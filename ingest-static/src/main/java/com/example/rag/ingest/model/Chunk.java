@@ -9,7 +9,7 @@ import java.util.UUID;
  * One piece of a document, ready to be embedded and stored.
  *
  * @param docId      stable id of the document (derived from its path, not its content)
- * @param version    document version (always 1 until Story 2, Task 2)
+ * @param version    document version, incremented when the source file changes
  * @param source     file name relative to the resources folder
  * @param page       1-based PDF page the chunk comes from
  * @param chunkIndex position of the chunk inside the document, starting at 0

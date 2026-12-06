@@ -8,8 +8,8 @@ public record IngestResult(String docId, String source, Status status, int chunk
         INGESTED,
         /** Same path and same checksum as a stored document: nothing to do. */
         SKIPPED_UNCHANGED,
-        /** Same path, different checksum. Replacing the old chunks is Story 1, Task 2. */
-        CHANGED_NOT_UPDATED,
+        /** Existing document was atomically replaced with a new checksum. */
+        UPDATED,
         /** The file could not be ingested; see message. Other files are not affected. */
         FAILED
     }
