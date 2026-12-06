@@ -10,6 +10,11 @@ import com.example.rag.ingest.service.DeletionService;
 import com.example.rag.ingest.service.IngestResult;
 import com.example.rag.ingest.service.IngestResult.Status;
 import com.example.rag.ingest.service.IngestionService;
+import com.example.rag.ingest.service.ReindexResult;
+import com.example.rag.ingest.service.ReindexService;
+import com.example.rag.ingest.store.ChunkRepository;
+import com.example.rag.ingest.store.DriftReport;
+import com.example.rag.ingest.store.ManifestEntry;
 import com.example.rag.ingest.store.OrphanReport;
 import com.example.rag.ingest.support.PdfTestFiles;
 import org.junit.jupiter.api.AfterAll;
@@ -50,7 +55,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
- * Tasks 1, 2 and 3 against a real PostgreSQL + pgvector database, through the real Spring wiring
+ * Tasks 1, 2, 3 and 4 against a real PostgreSQL + pgvector database, through the real Spring wiring
  * (PgVectorStore, transactions). Only the embedding model is replaced by {@link FakeEmbeddingModel}.
  *
  * <p>Database: the {@code IT_DB_URL}, {@code IT_DB_USER}, {@code IT_DB_PASSWORD} environment
@@ -96,6 +101,10 @@ class PgVectorIngestionIntegrationTest {
     DeletionService deletion;
     @Autowired
     VectorStore vectorStore;
+    @Autowired
+    ReindexService reindex;
+    @Autowired
+    ChunkRepository repository;
 
     private final StructureAwareChunker chunker = new StructureAwareChunker(200, 20);
     private final PdfPageExtractor extractor = new PdfPageExtractor();
@@ -130,8 +139,12 @@ class PgVectorIngestionIntegrationTest {
 
     @BeforeEach
     void cleanState() throws IOException {
-        jdbc.update("DELETE FROM vector_store");
         fake().reset();
+        if (repository.vectorDimensions() != FakeEmbeddingModel.DIMENSIONS) {
+            reindex.reindex(); // a re-index test switched the model: back to 768 dimensions
+        }
+        jdbc.update("DELETE FROM vector_store");
+        jdbc.update("DELETE FROM ingest_manifest");
         try (Stream<Path> files = Files.list(RESOURCES)) {
             for (Path f : files.toList()) {
                 Files.delete(f);
@@ -392,7 +405,175 @@ class PgVectorIngestionIntegrationTest {
         assertThat(report.clean()).isFalse();
     }
 
+    // ---------------- Task 4 ----------------
+
+    @Test
+    void manifestRecordsEveryFieldForEachDocument() throws IOException {
+        copySamples();
+        List<IngestResult> results = service.ingestAll();
+
+        List<ManifestEntry> manifest = repository.manifest();
+
+        assertThat(manifest).hasSize(3);
+        for (IngestResult r : results) {
+            ManifestEntry e = repository.manifestEntry(r.docId()).orElseThrow();
+            assertThat(e.source()).isEqualTo(r.source());
+            assertThat(e.checksum()).isEqualTo(DocumentIdentity.checksum(RESOURCES.resolve(r.source())));
+            assertThat(e.version()).isEqualTo(1);
+            assertThat(e.ingestedAt()).isNotNull();
+            assertThat(e.indexedAt()).isNotNull();
+            assertThat(e.embeddingModel()).isEqualTo(FakeEmbeddingModel.MODEL);
+            assertThat(e.embeddingDimensions()).isEqualTo(768);
+            assertThat(e.chunkCount()).isEqualTo(r.chunks()).isEqualTo(countRows(r.docId()));
+        }
+        assertThat(repository.reconcile().ok()).isTrue();
+    }
+
+    @Test
+    void manifestFollowsUpdatesFailuresAndDeletes() throws IOException {
+        Path file = PdfTestFiles.longDocument(RESOURCES.resolve("policy.pdf"), 2, "retention");
+        IngestResult first = service.ingestByName("policy.pdf");
+        ManifestEntry v1 = repository.manifestEntry(first.docId()).orElseThrow();
+
+        PdfTestFiles.longDocument(file, 4, "archive");
+        IngestResult update = service.ingestByName("policy.pdf");
+        ManifestEntry v2 = repository.manifestEntry(first.docId()).orElseThrow();
+        assertThat(v2.version()).isEqualTo(2);
+        assertThat(v2.checksum()).isEqualTo(DocumentIdentity.checksum(file)).isNotEqualTo(v1.checksum());
+        assertThat(v2.chunkCount()).isEqualTo(update.chunks()).isEqualTo(countRows(first.docId()));
+        assertThat(v2.ingestedAt()).isAfterOrEqualTo(v1.ingestedAt());
+        assertThat(repository.reconcile().ok()).isTrue();
+
+        // a failed update changes neither the chunks nor the manifest
+        PdfTestFiles.longDocument(file, 12, "changed again");
+        fake().onCall = n -> {
+            if (countRows(first.docId()) > update.chunks()) {
+                throw new IllegalStateException("Ollama went away");
+            }
+        };
+        assertThatThrownBy(() -> service.ingestByName("policy.pdf")).isInstanceOf(IngestException.class);
+        fake().reset();
+        assertThat(repository.manifestEntry(first.docId())).contains(v2);
+        assertThat(repository.reconcile().ok()).isTrue();
+
+        deletion.deleteByDocId(first.docId());
+        assertThat(repository.manifestEntry(first.docId())).isEmpty();
+        assertThat(repository.reconcile().ok()).isTrue();
+    }
+
+    @Test
+    void reconciliationShowsZeroDriftAndCatchesRealDrift() throws IOException {
+        copySamples();
+        List<IngestResult> results = service.ingestAll();
+        DriftReport clean = repository.reconcile();
+        assertThat(clean.ok()).isTrue();
+        assertThat(clean.driftCount()).isZero();
+        assertThat(clean.documentsInManifest()).isEqualTo(3);
+        assertThat(clean.documentsInVectorStore()).isEqualTo(3);
+
+        String policy = docId(results, "sample-policy.pdf");
+        String tables = docId(results, "sample-tables.pdf");
+        jdbc.update("DELETE FROM vector_store WHERE id = (SELECT id FROM vector_store WHERE metadata->>'doc_id' = ? LIMIT 1)", policy);
+        jdbc.update("DELETE FROM ingest_manifest WHERE doc_id = ?", tables);
+        jdbc.update("INSERT INTO ingest_manifest SELECT 'doc-ghost', 'ghost.pdf', checksum, version, embedding_model, "
+                + "embedding_dimensions, 3, ingested_at, indexed_at FROM ingest_manifest WHERE doc_id = ?", policy);
+
+        DriftReport drift = repository.reconcile();
+
+        assertThat(drift.ok()).isFalse();
+        assertThat(drift.drift()).extracting(DriftReport.Drift::problem)
+                .containsExactlyInAnyOrder("CHUNK_COUNT", "MISSING_IN_MANIFEST", "MISSING_IN_VECTOR_STORE");
+    }
+
+    @Test
+    void anUnchangedDocumentWithoutManifestEntryGetsOneOnTheNextScan() throws IOException {
+        copySamples();
+        service.ingestAll();
+        jdbc.update("DELETE FROM ingest_manifest"); // as after an upgrade from a version without manifest
+        assertThat(repository.reconcile().driftCount()).isEqualTo(3);
+
+        assertThat(service.ingestAll()).allSatisfy(r -> assertThat(r.status()).isEqualTo(Status.SKIPPED_UNCHANGED));
+
+        assertThat(repository.manifest()).hasSize(3);
+        assertThat(repository.reconcile().ok()).isTrue();
+    }
+
+    @Test
+    void fullReindexWithADifferentEmbeddingModelWorksOnTheSampleSet() throws IOException {
+        copySamples();
+        service.ingestAll();
+        List<Map<String, Object>> before = jdbc.queryForList(
+                "SELECT id::text, content, (metadata::jsonb - 'embedding_model')::text AS meta FROM vector_store ORDER BY id");
+        String query = jdbc.queryForObject("SELECT content FROM vector_store WHERE content LIKE '%Category 1 | 3 | Team A%'",
+                String.class);
+        assertThat(reindex.reindexReason()).isEmpty();
+
+        fake().model = "fake-model-b";
+        fake().dims = 384;
+        assertThat(reindex.reindexReason()).hasValueSatisfying(r -> assertThat(r).contains("768").contains("384"));
+
+        ReindexResult result = reindex.reindex();
+
+        assertThat(result.documents()).isEqualTo(3);
+        assertThat(result.chunks()).isEqualTo(before.size());
+        assertThat(result.previousModels()).containsExactly(FakeEmbeddingModel.MODEL);
+        assertThat(result.previousDimensions()).isEqualTo(768);
+        assertThat(result.model()).isEqualTo("fake-model-b");
+        assertThat(result.dimensions()).isEqualTo(384);
+        assertThat(result.reconciliation().ok()).isTrue();
+        assertThat(repository.vectorDimensions()).isEqualTo(384);
+        // same chunks, same ids, same metadata apart from the model
+        assertThat(jdbc.queryForList(
+                "SELECT id::text, content, (metadata::jsonb - 'embedding_model')::text AS meta FROM vector_store ORDER BY id"))
+                .isEqualTo(before);
+        assertThat(jdbc.queryForList("SELECT DISTINCT metadata->>'embedding_model' FROM vector_store", String.class))
+                .containsExactly("fake-model-b");
+        assertThat(repository.manifest()).allSatisfy(e -> {
+            assertThat(e.embeddingModel()).isEqualTo("fake-model-b");
+            assertThat(e.embeddingDimensions()).isEqualTo(384);
+        });
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM pg_indexes WHERE indexname = 'spring_ai_vector_index' "
+                + "AND indexdef LIKE '%hnsw%vector_cosine_ops%'", Integer.class)).isEqualTo(1);
+        assertThat(reindex.reindexReason()).isEmpty();
+
+        // queries and new ingests work with the new model
+        List<Document> hits = search(query);
+        assertThat(hits.get(0).getText()).isEqualTo(query);
+        PdfTestFiles.longDocument(RESOURCES.resolve("new.pdf"), 1, "after reindex");
+        assertThat(service.ingestByName("new.pdf").status()).isEqualTo(Status.INGESTED);
+        assertThat(repository.reconcile().ok()).isTrue();
+    }
+
+    @Test
+    void failedReindexLeavesTheOldIndexIntact() throws IOException {
+        copySamples();
+        service.ingestAll();
+        List<Map<String, Object>> before = jdbc.queryForList(
+                "SELECT id::text, content, metadata::text, embedding::text FROM vector_store ORDER BY id");
+        List<ManifestEntry> manifest = repository.manifest();
+
+        fake().model = "fake-model-b";
+        fake().dims = 384;
+        // fail once part of the new index has been written (inside the re-index transaction)
+        fake().onCall = n -> {
+            if (jdbc.queryForObject("SELECT COUNT(*) FROM vector_store_reindex", Integer.class) > 0) {
+                throw new IllegalStateException("Ollama went away during the re-index");
+            }
+        };
+        assertThatThrownBy(() -> reindex.reindex()).hasMessageContaining("Ollama went away during the re-index");
+
+        assertThat(repository.vectorDimensions()).isEqualTo(768);
+        assertThat(jdbc.queryForList("SELECT id::text, content, metadata::text, embedding::text FROM vector_store ORDER BY id"))
+                .isEqualTo(before);
+        assertThat(repository.manifest()).isEqualTo(manifest);
+        assertThat(jdbc.queryForObject("SELECT to_regclass('vector_store_reindex') IS NULL", Boolean.class)).isTrue();
+    }
+
     // ---------------- helpers ----------------
+
+    private static String docId(List<IngestResult> results, String source) {
+        return results.stream().filter(r -> r.source().equals(source)).findFirst().orElseThrow().docId();
+    }
 
     private List<Document> search(String query) {
         return vectorStore.similaritySearch(SearchRequest.builder().query(query).topK(5).build());

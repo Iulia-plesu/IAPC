@@ -20,6 +20,12 @@ public record IngestProperties(
     public record Chunk(@DefaultValue("800") int size, @DefaultValue("100") int overlap) {
     }
 
-    public record Ingest(@DefaultValue("true") boolean onStartup) {
+    /**
+     * @param onStartup             scan the resources folder when the service is ready
+     * @param reindexOnModelChange  before that scan, re-index everything if the stored vectors were made
+     *                              with another embedding model or have another size (Task 4)
+     */
+    public record Ingest(@DefaultValue("true") boolean onStartup,
+                         @DefaultValue("true") boolean reindexOnModelChange) {
     }
 }

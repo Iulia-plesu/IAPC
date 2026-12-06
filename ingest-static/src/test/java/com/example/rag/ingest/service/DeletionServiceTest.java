@@ -35,7 +35,7 @@ class DeletionServiceTest {
                 new IngestProperties.Resources(resources.toString()),
                 new IngestProperties.Chunk(200, 20),
                 "test-embedding-model",
-                new IngestProperties.Ingest(false));
+                new IngestProperties.Ingest(false, false));
         ingestion = new IngestionService(repository, new PdfPageExtractor(), props);
         deletion = new DeletionService(repository, props);
     }

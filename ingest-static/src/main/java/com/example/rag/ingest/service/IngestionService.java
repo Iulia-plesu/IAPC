@@ -94,6 +94,9 @@ public class IngestionService {
 
         if (repository.existsByDocIdAndChecksum(docId, checksum)) {
             log.info("Skipping {} (doc_id={}): unchanged", source, docId);
+            if (repository.manifestEntry(docId).isEmpty()) {
+                repository.backfillManifest(docId);
+            }
             return new IngestResult(docId, source, Status.SKIPPED_UNCHANGED,
                     (int) repository.countByDocId(docId), "Already ingested, same checksum");
         }

@@ -1,5 +1,7 @@
 package com.example.rag.ingest.store;
 
+import com.fasterxml.jackson.annotation.JsonProperty;
+
 /**
  * Result of the orphan check over the whole vector_store table.
  *
@@ -16,6 +18,7 @@ package com.example.rag.ingest.store;
 public record OrphanReport(long totalVectors, long missingMetadata, long missingEmbedding,
                            long staleVersions, long orphanVectors) {
 
+    @JsonProperty("clean")
     public boolean clean() {
         return orphanVectors == 0;
     }

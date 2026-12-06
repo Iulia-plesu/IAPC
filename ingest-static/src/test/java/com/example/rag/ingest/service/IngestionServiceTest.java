@@ -35,7 +35,7 @@ class IngestionServiceTest {
                 new IngestProperties.Resources(resources.toString()),
                 new IngestProperties.Chunk(200, 20),
                 "test-embedding-model",
-                new IngestProperties.Ingest(false));
+                new IngestProperties.Ingest(false, false));
         service = new IngestionService(repository, new PdfPageExtractor(), props);
     }
 
@@ -151,6 +151,29 @@ class IngestionServiceTest {
         // after the failure a retry works, because no half-stored document was left behind
         repository.failOnReplace = false;
         assertThat(service.ingestByName("policy.pdf").status()).isEqualTo(Status.INGESTED);
+    }
+
+    @Test
+    void manifestIsWrittenOnIngestUpdatedOnChangeAndBackfilledOnSkip() throws IOException {
+        policyPdf("policy.pdf", "retention");
+        IngestResult first = service.ingestByName("policy.pdf");
+        assertThat(repository.manifestEntry(first.docId())).hasValueSatisfying(e -> {
+            assertThat(e.version()).isEqualTo(1);
+            assertThat(e.chunkCount()).isEqualTo(first.chunks());
+            assertThat(e.source()).isEqualTo("policy.pdf");
+        });
+
+        policyPdf("policy.pdf", "changed content");
+        IngestResult update = service.ingestByName("policy.pdf");
+        assertThat(repository.manifestEntry(first.docId())).hasValueSatisfying(e -> {
+            assertThat(e.version()).isEqualTo(2);
+            assertThat(e.chunkCount()).isEqualTo(update.chunks());
+        });
+
+        repository.manifest.clear();
+        assertThat(service.ingestByName("policy.pdf").status()).isEqualTo(Status.SKIPPED_UNCHANGED);
+        assertThat(repository.manifestEntry(first.docId())).isPresent();
+        assertThat(repository.reconcile().ok()).isTrue();
     }
 
     @Test

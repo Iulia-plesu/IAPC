@@ -47,4 +47,20 @@ public interface ChunkRepository {
 
     /** Random chunks, for the manual "no garbled text" check. */
     List<StoredChunk> sample(int count);
+
+    // ---------------- Task 4 ----------------
+
+    /** Every manifest entry, ordered by source. */
+    List<ManifestEntry> manifest();
+
+    Optional<ManifestEntry> manifestEntry(String docId);
+
+    /** Writes a missing manifest entry from the stored chunks of a consistent document. */
+    boolean backfillManifest(String docId);
+
+    /** Size of the stored vectors. */
+    int vectorDimensions();
+
+    /** Compares the manifest with what the vector store really holds. */
+    DriftReport reconcile();
 }
