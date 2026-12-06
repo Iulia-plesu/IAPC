@@ -13,6 +13,7 @@ public class InMemoryChunkRepository implements ChunkRepository {
 
     public final Map<String, Chunk> byId = new LinkedHashMap<>();
     public boolean failOnSave;
+    public boolean failOnReplace;
     public int saveCalls;
 
     @Override
@@ -26,6 +27,15 @@ public class InMemoryChunkRepository implements ChunkRepository {
     }
 
     @Override
+    public int latestVersionByDocId(String docId) {
+        return byId.values().stream()
+                .filter(c -> c.docId().equals(docId))
+                .mapToInt(Chunk::version)
+                .max()
+                .orElse(0);
+    }
+
+    @Override
     public void saveAll(List<Chunk> chunks) {
         saveCalls++;
         // store half first, then fail, to prove the service cleans up partial writes
@@ -35,6 +45,21 @@ public class InMemoryChunkRepository implements ChunkRepository {
             }
             byId.put(chunks.get(i).id(), chunks.get(i));
         }
+    }
+
+    @Override
+    public void replaceDocument(String docId, List<Chunk> chunks) {
+        saveCalls++;
+        Map<String, Chunk> replacement = new LinkedHashMap<>(byId);
+        replacement.values().removeIf(c -> c.docId().equals(docId));
+        for (int i = 0; i < chunks.size(); i++) {
+            if (failOnReplace && i == chunks.size() / 2) {
+                throw new IllegalStateException("embedding service unavailable");
+            }
+            replacement.put(chunks.get(i).id(), chunks.get(i));
+        }
+        byId.clear();
+        byId.putAll(replacement);
     }
 
     @Override

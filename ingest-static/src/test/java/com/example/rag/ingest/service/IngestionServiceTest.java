@@ -92,16 +92,49 @@ class IngestionServiceTest {
     }
 
     @Test
-    void changedFileIsDetectedAndOldChunksAreLeftUntouched() throws IOException {
+    void changedFileIsDetectedAndAtomicallyReplacesOldChunks() throws IOException {
         policyPdf("policy.pdf", "retention");
-        service.ingestByName("policy.pdf");
-        int stored = repository.byId.size();
+        IngestResult first = service.ingestByName("policy.pdf");
+        List<Chunk> oldChunks = new ArrayList<>(repository.byId.values());
 
-        policyPdf("policy.pdf", "changed content").toFile().setLastModified(System.currentTimeMillis());
+        policyPdf("policy.pdf", "changed content");
         IngestResult result = service.ingestByName("policy.pdf");
 
-        assertThat(result.status()).isEqualTo(Status.CHANGED_NOT_UPDATED);
-        assertThat(repository.byId).hasSize(stored);
+        assertThat(result.status()).isEqualTo(Status.UPDATED);
+        assertThat(result.docId()).isEqualTo(first.docId());
+        assertThat(result.chunks()).isEqualTo(6);
+        assertThat(repository.byId).hasSize(6);
+        assertThat(repository.byId.values())
+                .allSatisfy(chunk -> {
+                    assertThat(chunk.checksum()).isNotEqualTo(oldChunks.get(0).checksum());
+                    assertThat(chunk.version()).isEqualTo(2);
+                });
+        assertThat(repository.byId.values()).hasSize(result.chunks());
+    }
+
+    @Test
+    void failedUpdateRetainsPreviousChunksAndCanBeRetried() throws IOException {
+        policyPdf("policy.pdf", "retention");
+        service.ingestByName("policy.pdf");
+        List<Chunk> oldChunks = new ArrayList<>(repository.byId.values());
+        String previousChecksum = oldChunks.get(0).checksum();
+
+        policyPdf("policy.pdf", "changed content");
+        repository.failOnReplace = true;
+
+        assertThatThrownBy(() -> service.ingestByName("policy.pdf"))
+                .isInstanceOf(IngestException.class)
+                .hasMessageContaining("previous chunks were retained");
+        assertThat(repository.byId.values()).containsExactlyElementsOf(oldChunks);
+        assertThat(repository.byId.values()).allSatisfy(
+                chunk -> assertThat(chunk.checksum()).isEqualTo(previousChecksum));
+
+        repository.failOnReplace = false;
+        IngestResult retry = service.ingestByName("policy.pdf");
+        assertThat(retry.status()).isEqualTo(Status.UPDATED);
+        assertThat(repository.byId).hasSize(retry.chunks());
+        assertThat(repository.byId.values()).allSatisfy(
+                chunk -> assertThat(chunk.version()).isEqualTo(2));
     }
 
     @Test

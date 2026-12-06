@@ -8,6 +8,7 @@ import org.springframework.ai.document.Document;
 import org.springframework.ai.vectorstore.VectorStore;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Repository;
+import org.springframework.transaction.annotation.Transactional;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -46,7 +47,42 @@ public class PgVectorChunkRepository implements ChunkRepository {
     }
 
     @Override
+    public int latestVersionByDocId(String docId) {
+        Integer version = jdbc.queryForObject(
+                "SELECT COALESCE(MAX((metadata->>'version')::integer), 0) "
+                        + "FROM vector_store WHERE metadata->>'doc_id' = ?",
+                Integer.class, docId);
+        return version == null ? 0 : version;
+    }
+
+    @Override
     public void saveAll(List<Chunk> chunks) {
+        addChunks(chunks);
+        log.info("Stored {} chunks", chunks.size());
+    }
+
+    @Override
+    @Transactional
+    public void replaceDocument(String docId, List<Chunk> chunks) {
+        if (chunks.isEmpty()) {
+            throw new IllegalArgumentException("Cannot replace a document with no chunks");
+        }
+        String checksum = chunks.get(0).checksum();
+        if (chunks.stream().anyMatch(chunk ->
+                !chunk.docId().equals(docId) || !chunk.checksum().equals(checksum))) {
+            throw new IllegalArgumentException("Replacement chunks must share the document id and checksum");
+        }
+
+        addChunks(chunks);
+        int deleted = jdbc.update(
+                "DELETE FROM vector_store WHERE metadata->>'doc_id' = ? "
+                        + "AND metadata->>'checksum' IS DISTINCT FROM ?",
+                docId, checksum);
+        log.info("Atomically replaced {} with checksum {} ({} chunks, {} old chunks removed)",
+                docId, checksum, chunks.size(), deleted);
+    }
+
+    private void addChunks(List<Chunk> chunks) {
         List<Document> batch = new ArrayList<>(BATCH_SIZE);
         for (Chunk chunk : chunks) {
             batch.add(Document.builder()
@@ -62,7 +98,6 @@ public class PgVectorChunkRepository implements ChunkRepository {
         if (!batch.isEmpty()) {
             vectorStore.add(List.copyOf(batch));
         }
-        log.info("Stored {} chunks", chunks.size());
     }
 
     @Override

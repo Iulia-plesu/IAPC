@@ -21,13 +21,11 @@ import java.util.List;
 import java.util.Locale;
 import java.util.stream.Stream;
 
-/** Story 1, Task 1: PDF -> text -> structure-aware chunks -> embeddings -> vector store. */
+/** Story 1: PDF -> text -> structure-aware chunks -> embeddings -> vector store. */
 @Service
 public class IngestionService {
 
     private static final Logger log = LoggerFactory.getLogger(IngestionService.class);
-    private static final int VERSION = 1;
-
     private final ChunkRepository repository;
     private final PdfPageExtractor extractor;
     private final StructureAwareChunker chunker;
@@ -99,16 +97,26 @@ public class IngestionService {
             return new IngestResult(docId, source, Status.SKIPPED_UNCHANGED,
                     (int) repository.countByDocId(docId), "Already ingested, same checksum");
         }
-        if (repository.existsByDocId(docId)) {
-            log.warn("{} changed since it was ingested. Replacing old chunks is handled in Task 2", source);
-            return new IngestResult(docId, source, Status.CHANGED_NOT_UPDATED, 0,
-                    "File changed; the update process (Task 2) is not implemented yet. Stored chunks left untouched");
-        }
-
         List<PageText> pages = extractor.extract(path);
-        List<Chunk> chunks = chunker.chunk(docId, VERSION, source, checksum, pages);
+        boolean replacing = repository.existsByDocId(docId);
+        int version = replacing ? repository.latestVersionByDocId(docId) + 1 : 1;
+        List<Chunk> chunks = chunker.chunk(docId, version, source, checksum, pages);
         if (chunks.isEmpty()) {
             throw new IngestException("No extractable text in " + source + " (scanned or garbled PDF?)");
+        }
+
+        if (replacing) {
+            try {
+                repository.replaceDocument(docId, chunks);
+            } catch (RuntimeException e) {
+                log.error("Atomic update of {} failed; previous chunks were retained: {}",
+                        source, e.getMessage());
+                throw new IngestException("Updating " + source + " failed; previous chunks were retained: "
+                        + e.getMessage(), e);
+            }
+            log.info("Updated {} (doc_id={}, version={}, {} pages, {} chunks)",
+                    source, docId, version, pages.size(), chunks.size());
+            return new IngestResult(docId, source, Status.UPDATED, chunks.size(), "Updated");
         }
 
         try {
