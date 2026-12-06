@@ -48,6 +48,19 @@ class PdfPageExtractorTest {
     }
 
     @Test
+    void tableCellsAreSeparatedByTabs() throws IOException {
+        Path pdf = PdfTestFiles.table(dir.resolve("table.pdf"), "1. Fees", List.of(
+                List.of("Record type", "Years", "Owner"),
+                List.of("Category 1", "3", "Team A"),
+                List.of("Category 2", "4", "Team B")));
+
+        String text = extractor.extract(pdf).get(0).text();
+
+        assertThat(text).contains("Category 1\t3\tTeam A").contains("Record type\tYears\tOwner");
+        assertThat(text).contains("1. Fees").doesNotContain("1.\tFees");
+    }
+
+    @Test
     void corruptFileFailsWithIngestException() throws IOException {
         Path fake = Files.writeString(dir.resolve("fake.pdf"), "this is not a pdf");
 

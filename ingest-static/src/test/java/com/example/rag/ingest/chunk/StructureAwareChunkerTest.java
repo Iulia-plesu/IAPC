@@ -119,6 +119,62 @@ class StructureAwareChunkerTest {
     }
 
     @Test
+    void tabSeparatedRowsBecomeATableWithPipes() {
+        String page = "3. Fees\nRecord type\tYears\tOwner\nCategory 1\t3\tTeam A\nCategory 2\t4\tTeam B";
+
+        List<Chunk> chunks = chunk(new PageText(1, page));
+
+        assertThat(chunks).singleElement().satisfies(c -> assertThat(c.text())
+                .contains("Record type | Years | Owner\nCategory 1 | 3 | Team A\nCategory 2 | 4 | Team B"));
+    }
+
+    @Test
+    void proseLinesWithANumberAreNotMistakenForTableRows() {
+        String page = "Article 1. Purpose\nThe purpose procedure requires approval\nmade (rule 1). Records must be kept for at least 3\n"
+                + "years and reviewed every 2 months.";
+
+        List<Chunk> chunks = chunk(new PageText(1, page));
+
+        assertThat(chunks).singleElement().satisfies(c -> assertThat(c.text()).isEqualTo(
+                "Article 1. Purpose\nThe purpose procedure requires approval made (rule 1). "
+                        + "Records must be kept for at least 3 years and reviewed every 2 months."));
+    }
+
+    @Test
+    void sentenceRunningOverAPageBreakIsCompletedOnItsFirstPage() {
+        List<Chunk> chunks = chunk(
+                new PageText(1, "1. Scope\nThe policy applies to every team and requires written approval from the"),
+                new PageText(2, "compliance officer before any change. Records are kept for 3 years."));
+
+        assertThat(chunks).hasSize(2);
+        assertThat(chunks.get(0).page()).isEqualTo(1);
+        assertThat(chunks.get(0).text()).endsWith("written approval from the compliance officer before any change.");
+        assertThat(chunks.get(1).page()).isEqualTo(2);
+        assertThat(chunks.get(1).text()).isEqualTo("Records are kept for 3 years.");
+    }
+
+    @Test
+    void headingAtTheBottomOfAPageStaysWithItsText() {
+        List<Chunk> chunks = chunk(
+                new PageText(1, "1. Scope\nThe policy applies to every team.\n2. Data Retention"),
+                new PageText(2, "Records are kept for 3 years."));
+
+        assertThat(chunks).hasSize(2);
+        assertThat(chunks.get(1).page()).isEqualTo(2);
+        assertThat(chunks.get(1).section()).isEqualTo("2. Data Retention");
+        assertThat(chunks.get(1).text()).isEqualTo("2. Data Retention\nRecords are kept for 3 years.");
+    }
+
+    @Test
+    void overlapStartsOnASentenceWhenPossible() {
+        List<Chunk> chunks = chunk(new PageText(1, sentences(40, "storage")));
+
+        for (int i = 1; i < chunks.size(); i++) {
+            assertThat(chunks.get(i).text()).startsWith("Sentence ");
+        }
+    }
+
+    @Test
     void garbledPageIsSkippedAndOthersAreKept() {
         String garbage = "\uFFFD\uFFFD\uFFFD\uE001\uE002 \uFFFD\uFFFD\uFFFD\uFFFD\uE003\uE004 \uFFFD\uFFFD\uFFFD\uFFFD\uFFFD";
 

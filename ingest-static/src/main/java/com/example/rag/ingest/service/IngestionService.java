@@ -105,27 +105,24 @@ public class IngestionService {
             throw new IngestException("No extractable text in " + source + " (scanned or garbled PDF?)");
         }
 
-        if (replacing) {
-            try {
-                repository.replaceDocument(docId, chunks);
-            } catch (RuntimeException e) {
-                log.error("Atomic update of {} failed; previous chunks were retained: {}",
-                        source, e.getMessage());
+        // New and changed documents both go through the same atomic write: insert the new chunks
+        // and remove any other version in one transaction. A failure rolls everything back, so a
+        // new document is never half-stored and a changed one keeps its previous version.
+        try {
+            repository.replaceDocument(docId, chunks);
+        } catch (RuntimeException e) {
+            if (replacing) {
+                log.error("Atomic update of {} failed; previous chunks were retained: {}", source, e.getMessage());
                 throw new IngestException("Updating " + source + " failed; previous chunks were retained: "
                         + e.getMessage(), e);
             }
+            log.error("Storing {} failed; nothing was stored: {}", source, e.getMessage());
+            throw new IngestException("Storing " + source + " failed; nothing was stored: " + e.getMessage(), e);
+        }
+        if (replacing) {
             log.info("Updated {} (doc_id={}, version={}, {} pages, {} chunks)",
                     source, docId, version, pages.size(), chunks.size());
-            return new IngestResult(docId, source, Status.UPDATED, chunks.size(), "Updated");
-        }
-
-        try {
-            repository.saveAll(chunks);
-        } catch (RuntimeException e) {
-            // A half-stored document would later be mistaken for a complete one, so remove it.
-            log.error("Storing {} failed, removing partial chunks: {}", source, e.getMessage());
-            repository.deleteByDocId(docId);
-            throw new IngestException("Storing " + source + " failed: " + e.getMessage(), e);
+            return new IngestResult(docId, source, Status.UPDATED, chunks.size(), "Updated to version " + version);
         }
         log.info("Ingested {} (doc_id={}, {} pages, {} chunks)", source, docId, pages.size(), chunks.size());
         return new IngestResult(docId, source, Status.INGESTED, chunks.size(), "Ingested");

@@ -1,0 +1,337 @@
+package com.example.rag.ingest.it;
+
+import com.example.rag.ingest.IngestException;
+import com.example.rag.ingest.chunk.StructureAwareChunker;
+import com.example.rag.ingest.model.Chunk;
+import com.example.rag.ingest.model.DocumentIdentity;
+import com.example.rag.ingest.pdf.PdfPageExtractor;
+import com.example.rag.ingest.service.IngestResult;
+import com.example.rag.ingest.service.IngestResult.Status;
+import com.example.rag.ingest.service.IngestionService;
+import com.example.rag.ingest.support.PdfTestFiles;
+import org.junit.jupiter.api.AfterAll;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.EnabledIf;
+import org.springframework.ai.embedding.EmbeddingModel;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.boot.test.context.TestConfiguration;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Primary;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.test.context.DynamicPropertyRegistry;
+import org.springframework.test.context.DynamicPropertySource;
+import org.testcontainers.DockerClientFactory;
+import org.testcontainers.postgresql.PostgreSQLContainer;
+import org.testcontainers.utility.DockerImageName;
+
+import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.stream.Stream;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+/**
+ * Tasks 1 and 2 against a real PostgreSQL + pgvector database, through the real Spring wiring
+ * (PgVectorStore, transactions). Only the embedding model is replaced by {@link FakeEmbeddingModel}.
+ *
+ * <p>Database: the {@code IT_DB_URL}, {@code IT_DB_USER}, {@code IT_DB_PASSWORD} environment
+ * variables if set (the database needs the vector, hstore and uuid-ossp extensions), otherwise a
+ * {@code pgvector/pgvector:pg16} container started with Docker. Skipped when neither is available.
+ */
+@SpringBootTest(
+        webEnvironment = SpringBootTest.WebEnvironment.NONE,
+        properties = {
+                "eureka.client.enabled=false",
+                "spring.cloud.discovery.enabled=false",
+                "spring.ai.model.embedding=none",
+                "spring.ai.model.chat=none",
+                "spring.ai.vectorstore.pgvector.initialize-schema=true",
+                "spring.ai.vectorstore.pgvector.dimensions=" + FakeEmbeddingModel.DIMENSIONS,
+                "app.ingest.on-startup=false",
+                "app.chunk.size=200",
+                "app.chunk.overlap=20"
+        })
+@EnabledIf("databaseAvailable")
+class PgVectorIngestionIntegrationTest {
+
+    private static final String SAMPLES = "sample-policy.pdf,sample-tables.pdf,sample-two-columns.pdf";
+    private static final Path RESOURCES = createTempDir();
+    private static PostgreSQLContainer container;
+
+    @TestConfiguration
+    static class FakeEmbeddingConfig {
+        @Bean
+        @Primary
+        FakeEmbeddingModel fakeEmbeddingModel() {
+            return new FakeEmbeddingModel();
+        }
+    }
+
+    @Autowired
+    IngestionService service;
+    @Autowired
+    JdbcTemplate jdbc;
+    @Autowired
+    EmbeddingModel embeddingModel;
+
+    private final StructureAwareChunker chunker = new StructureAwareChunker(200, 20);
+    private final PdfPageExtractor extractor = new PdfPageExtractor();
+
+    static boolean databaseAvailable() {
+        return System.getenv("IT_DB_URL") != null || DockerClientFactory.instance().isDockerAvailable();
+    }
+
+    @DynamicPropertySource
+    static void properties(DynamicPropertyRegistry registry) {
+        if (System.getenv("IT_DB_URL") != null) {
+            registry.add("spring.datasource.url", () -> System.getenv("IT_DB_URL"));
+            registry.add("spring.datasource.username", () -> System.getenv().getOrDefault("IT_DB_USER", "rag"));
+            registry.add("spring.datasource.password", () -> System.getenv().getOrDefault("IT_DB_PASSWORD", ""));
+        } else {
+            container = new PostgreSQLContainer(DockerImageName.parse("pgvector/pgvector:pg16")
+                    .asCompatibleSubstituteFor("postgres"));
+            container.start();
+            registry.add("spring.datasource.url", container::getJdbcUrl);
+            registry.add("spring.datasource.username", container::getUsername);
+            registry.add("spring.datasource.password", container::getPassword);
+        }
+        registry.add("app.resources.path", RESOURCES::toString);
+    }
+
+    @AfterAll
+    static void stopContainer() {
+        if (container != null) {
+            container.stop();
+        }
+    }
+
+    @BeforeEach
+    void cleanState() throws IOException {
+        jdbc.update("DELETE FROM vector_store");
+        fake().reset();
+        try (Stream<Path> files = Files.list(RESOURCES)) {
+            for (Path f : files.toList()) {
+                Files.delete(f);
+            }
+        }
+    }
+
+    // ---------------- Task 1 ----------------
+
+    @Test
+    void sampleSetIsIngestedEndToEndWithFullMetadataOnEveryChunk() throws IOException {
+        copySamples();
+
+        List<IngestResult> results = service.ingestAll();
+
+        assertThat(results).hasSize(3).allSatisfy(r -> assertThat(r.status()).isEqualTo(Status.INGESTED));
+        for (IngestResult r : results) {
+            assertThat(countRows(r.docId())).isEqualTo(r.chunks()).isEqualTo(expectedChunks(r.source()));
+        }
+        List<Map<String, Object>> rows = jdbc.queryForList(
+                "SELECT metadata->>'doc_id' AS doc_id, metadata->>'version' AS version, metadata->>'source' AS source, "
+                        + "metadata->>'page' AS page, metadata->>'chunk_index' AS chunk_index, "
+                        + "metadata->>'checksum' AS checksum, content, embedding IS NOT NULL AS embedded FROM vector_store");
+        assertThat(rows).hasSize(results.stream().mapToInt(IngestResult::chunks).sum());
+        assertThat(rows).allSatisfy(row -> {
+            for (String key : List.of("doc_id", "version", "source", "page", "chunk_index", "checksum")) {
+                assertThat(row.get(key)).as(key).isNotNull();
+            }
+            assertThat((String) row.get("content")).isNotBlank();
+            assertThat(row.get("embedded")).isEqualTo(true);
+        });
+        // tables keep their columns, multi-column text keeps its sentences together
+        assertThat(rows).anySatisfy(row -> assertThat((String) row.get("content"))
+                .contains("Category 1 | 3 | Team A | $1.50"));
+        assertThat(rows).anySatisfy(row -> assertThat((String) row.get("content"))
+                .contains("Records must be kept for at least 3 years and reviewed every 2 months."));
+    }
+
+    @Test
+    void reRunningTheSameFilesCreatesNoDuplicates() throws IOException {
+        copySamples();
+        service.ingestAll();
+        int before = countAll();
+
+        List<IngestResult> again = service.ingestAll();
+
+        assertThat(again).allSatisfy(r -> assertThat(r.status()).isEqualTo(Status.SKIPPED_UNCHANGED));
+        assertThat(countAll()).isEqualTo(before);
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM (SELECT metadata->>'doc_id', metadata->>'chunk_index' "
+                + "FROM vector_store GROUP BY 1, 2 HAVING COUNT(*) > 1) d", Integer.class)).isZero();
+    }
+
+    // ---------------- Task 2 ----------------
+
+    @Test
+    void changedFileIsDetectedAndChunkCountAfterUpdateMatchesExpected() throws IOException {
+        Path file = PdfTestFiles.longDocument(RESOURCES.resolve("policy.pdf"), 2, "retention");
+        IngestResult first = service.ingestByName("policy.pdf");
+        String oldChecksum = DocumentIdentity.checksum(file);
+        assertThat(service.ingestByName("policy.pdf").status()).isEqualTo(Status.SKIPPED_UNCHANGED);
+
+        PdfTestFiles.longDocument(file, 4, "archive");
+        String newChecksum = DocumentIdentity.checksum(file);
+        int expected = expectedChunks("policy.pdf");
+        assertThat(newChecksum).isNotEqualTo(oldChecksum);
+        assertThat(expected).isNotEqualTo(first.chunks());
+
+        IngestResult update = service.ingestByName("policy.pdf");
+
+        assertThat(update.status()).isEqualTo(Status.UPDATED);
+        assertThat(update.docId()).isEqualTo(first.docId());
+        assertThat(update.chunks()).isEqualTo(expected);
+        assertThat(countRows(first.docId())).isEqualTo(expected);
+        assertThat(checksums(first.docId())).containsExactly(newChecksum);
+        assertThat(jdbc.queryForList("SELECT DISTINCT metadata->>'version' FROM vector_store", String.class))
+                .containsExactly("2");
+        assertThat(service.ingestByName("policy.pdf").status()).isEqualTo(Status.SKIPPED_UNCHANGED);
+        assertThat(countRows(first.docId())).isEqualTo(expected);
+    }
+
+    @Test
+    void readersNeverSeeAMixOrAnEmptyResultDuringAnUpdate() throws Exception {
+        Path file = PdfTestFiles.longDocument(RESOURCES.resolve("policy.pdf"), 2, "retention");
+        IngestResult first = service.ingestByName("policy.pdf");
+        String oldChecksum = DocumentIdentity.checksum(file);
+        PdfTestFiles.longDocument(file, 12, "archive"); // > 50 chunks: stored in several batches
+
+        // At every embedding call of the update, compare what the writing transaction sees with
+        // what another connection (a reader) sees at that moment.
+        List<int[]> seen = Collections.synchronizedList(new ArrayList<>());
+        List<Set<String>> readerChecksums = Collections.synchronizedList(new ArrayList<>());
+        ExecutorService reader = Executors.newSingleThreadExecutor();
+        try {
+            fake().onCall = n -> {
+                int insideTransaction = countRows(first.docId());
+                try {
+                    int outside = reader.submit(() -> countRows(first.docId())).get();
+                    readerChecksums.add(reader.submit(() -> checksums(first.docId())).get());
+                    seen.add(new int[]{insideTransaction, outside});
+                } catch (Exception e) {
+                    throw new IllegalStateException(e);
+                }
+            };
+            IngestResult update = service.ingestByName("policy.pdf");
+            assertThat(update.status()).isEqualTo(Status.UPDATED);
+        } finally {
+            reader.shutdownNow();
+        }
+
+        assertThat(seen).as("the update wrote rows before the last embedding call")
+                .anySatisfy(s -> assertThat(s[0]).isGreaterThan(first.chunks()));
+        assertThat(seen).allSatisfy(s -> assertThat(s[1]).isEqualTo(first.chunks()));
+        assertThat(readerChecksums).allSatisfy(c -> assertThat(c).containsExactly(oldChecksum));
+        assertThat(checksums(first.docId())).containsExactly(DocumentIdentity.checksum(file));
+    }
+
+    @Test
+    void failureMidUpdateLeavesThePreviousVersionIntact() throws IOException {
+        Path file = PdfTestFiles.longDocument(RESOURCES.resolve("policy.pdf"), 2, "retention");
+        IngestResult first = service.ingestByName("policy.pdf");
+        List<Map<String, Object>> before = snapshot();
+        PdfTestFiles.longDocument(file, 12, "archive");
+
+        // fail once part of the new version has already been inserted in the transaction
+        fake().onCall = n -> {
+            if (countRows(first.docId()) > first.chunks()) {
+                throw new IllegalStateException("Ollama went away");
+            }
+        };
+        assertThatThrownBy(() -> service.ingestByName("policy.pdf"))
+                .isInstanceOf(IngestException.class)
+                .hasMessageContaining("previous chunks were retained");
+
+        assertThat(snapshot()).isEqualTo(before);
+
+        fake().reset();
+        IngestResult retry = service.ingestByName("policy.pdf");
+        assertThat(retry.status()).isEqualTo(Status.UPDATED);
+        assertThat(countRows(first.docId())).isEqualTo(expectedChunks("policy.pdf")).isEqualTo(retry.chunks());
+    }
+
+    @Test
+    void failureDuringFirstIngestStoresNothingAndCanBeRetried() throws IOException {
+        PdfTestFiles.longDocument(RESOURCES.resolve("policy.pdf"), 12, "retention");
+        fake().onCall = n -> {
+            if (countAll() > 0) {
+                throw new IllegalStateException("Ollama went away");
+            }
+        };
+
+        assertThatThrownBy(() -> service.ingestByName("policy.pdf"))
+                .isInstanceOf(IngestException.class)
+                .hasMessageContaining("nothing was stored");
+        assertThat(countAll()).isZero();
+
+        fake().reset();
+        assertThat(service.ingestByName("policy.pdf").status()).isEqualTo(Status.INGESTED);
+        assertThat(countAll()).isEqualTo(expectedChunks("policy.pdf"));
+    }
+
+    // ---------------- helpers ----------------
+
+    private FakeEmbeddingModel fake() {
+        return (FakeEmbeddingModel) embeddingModel;
+    }
+
+    private int expectedChunks(String name) {
+        Path file = RESOURCES.resolve(name);
+        try {
+            List<Chunk> chunks = chunker.chunk(DocumentIdentity.docId(RESOURCES, file), 1, name,
+                    DocumentIdentity.checksum(file), extractor.extract(file));
+            return chunks.size();
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
+    }
+
+    private int countAll() {
+        return jdbc.queryForObject("SELECT COUNT(*) FROM vector_store", Integer.class);
+    }
+
+    private int countRows(String docId) {
+        return jdbc.queryForObject("SELECT COUNT(*) FROM vector_store WHERE metadata->>'doc_id' = ?",
+                Integer.class, docId);
+    }
+
+    private Set<String> checksums(String docId) {
+        return Set.copyOf(jdbc.queryForList("SELECT DISTINCT metadata->>'checksum' FROM vector_store "
+                + "WHERE metadata->>'doc_id' = ?", String.class, docId));
+    }
+
+    private List<Map<String, Object>> snapshot() {
+        return jdbc.queryForList("SELECT id::text, content, metadata::text FROM vector_store ORDER BY id");
+    }
+
+    private static void copySamples() throws IOException {
+        Path samples = Stream.of(Path.of("..", "resources"), Path.of("resources"))
+                .filter(p -> Files.isRegularFile(p.resolve("sample-tables.pdf")))
+                .findFirst()
+                .orElseThrow(() -> new IllegalStateException("Cannot find the sample PDFs in ./resources"));
+        for (String name : SAMPLES.split(",")) {
+            Files.copy(samples.resolve(name), RESOURCES.resolve(name), StandardCopyOption.REPLACE_EXISTING);
+        }
+    }
+
+    private static Path createTempDir() {
+        try {
+            return Files.createTempDirectory("ingest-it-");
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
+    }
+}

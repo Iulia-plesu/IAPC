@@ -56,11 +56,20 @@ public class PgVectorChunkRepository implements ChunkRepository {
     }
 
     @Override
+    @Transactional
     public void saveAll(List<Chunk> chunks) {
+        chunks.stream().map(Chunk::docId).distinct().sorted().forEach(this::lockDocument);
         addChunks(chunks);
         log.info("Stored {} chunks", chunks.size());
     }
 
+    /**
+     * Stores {@code chunks} as the only content of {@code docId}, in one transaction:
+     * the new chunks are inserted, then every chunk of the document with another checksum is
+     * deleted. Readers see either the old version or the new one, never both and never nothing.
+     * If embedding, insert or delete fails, the transaction rolls back and the old version stays.
+     * Used for new documents too, so a crash in the middle never leaves a half-stored document.
+     */
     @Override
     @Transactional
     public void replaceDocument(String docId, List<Chunk> chunks) {
@@ -73,13 +82,21 @@ public class PgVectorChunkRepository implements ChunkRepository {
             throw new IllegalArgumentException("Replacement chunks must share the document id and checksum");
         }
 
+        // Two writers of the same document (startup scan and a REST call, or two instances)
+        // run one after the other, so the second one's delete sees the first one's rows.
+        lockDocument(docId);
         addChunks(chunks);
         int deleted = jdbc.update(
                 "DELETE FROM vector_store WHERE metadata->>'doc_id' = ? "
                         + "AND metadata->>'checksum' IS DISTINCT FROM ?",
                 docId, checksum);
-        log.info("Atomically replaced {} with checksum {} ({} chunks, {} old chunks removed)",
+        log.info("Atomically stored {} with checksum {} ({} chunks, {} old chunks removed)",
                 docId, checksum, chunks.size(), deleted);
+    }
+
+    /** Transaction-scoped PostgreSQL lock on one document, released at commit or rollback. */
+    private void lockDocument(String docId) {
+        jdbc.query("SELECT pg_advisory_xact_lock(hashtextextended(?, 0))", rs -> null, docId);
     }
 
     private void addChunks(List<Chunk> chunks) {

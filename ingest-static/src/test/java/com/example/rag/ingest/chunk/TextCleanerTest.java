@@ -35,6 +35,11 @@ class TextCleanerTest {
     }
 
     @Test
+    void removesPrivateUseGlyphs() {
+        assertThat(TextCleaner.clean("Fee \uE001schedule\uF0B7")).isEqualTo("Fee schedule");
+    }
+
+    @Test
     void nullAndShortTextAreSafe() {
         assertThat(TextCleaner.clean(null)).isEmpty();
         assertThat(TextCleaner.isGarbled("\uFFFD")).isFalse();

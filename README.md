@@ -17,16 +17,18 @@ PDF in ./resources  ->  page text (PDFBox)  ->  cleaning  ->  structure-aware ch
 * **Re-run of the same file**: skipped (`SKIPPED_UNCHANGED`), no duplicates.
 * **Same path, different content**: detected by SHA-256 checksum, then ingested as the next document version. New chunks and removal of old chunks run in one PostgreSQL transaction.
 * **Failed update**: the transaction rolls back, leaving the previous version intact; queries see the old or new version, never a partial mixture or empty replacement.
-* **Failure while storing**: partial chunks of that document are removed, so a half-stored document is never mistaken for a complete one.
+* **Failure while storing a new document**: the same transaction rolls back, so nothing is stored and a half-stored document can never be mistaken for a complete one (not even after a crash).
+* **Two writers of the same document** (startup scan and a REST call, or two instances): a PostgreSQL advisory lock per `doc_id` makes them run one after the other.
 * **A bad file never stops a scan**: logged and reported as `FAILED`.
 * **Path safety**: only PDFs inside the resources folder are accepted.
 
 ### Chunking rules
 * Size and overlap are approximate tokens (1 token ~ 4 characters). `size >= 100`, `0 <= overlap <= size/2`; invalid values stop the service at startup.
 * Headings (`1.2 Scope`, `Article 5. Penalties`, ALL CAPS lines) start a new chunk, without overlap across headings.
-* Tables stay in one chunk and are split only between rows; rows are stored as `a | b | c`.
-* Paragraphs are split on sentence boundaries. Chunks never cross a page, so `page` is exact.
-* Garbled pages (over 30% unreadable characters) are skipped and logged. Ligatures, soft hyphens, control characters and line-end hyphenation are cleaned.
+* Tables stay in one chunk and are split only between rows; rows are stored as `a | b | c`. Cells are found from the gaps between words in the PDF (a gap wider than one font size starts a new cell).
+* Multi-column pages are read column by column (content-stream order), so lines of neighbouring columns are never interleaved.
+* Paragraphs are split on sentence boundaries, and the overlap starts on a sentence when possible. Chunks never cross a page, so `page` is exact; the one exception is a sentence that runs over a page break, which is completed on the page where it starts. A heading at the bottom of a page stays with its text on the next page.
+* Garbled pages (over 30% unreadable characters) are skipped and logged. Ligatures, soft hyphens, control characters, private-use glyphs and line-end hyphenation are cleaned.
 
 ## Configuration
 
@@ -67,58 +69,76 @@ Status values: `INGESTED`, `SKIPPED_UNCHANGED`, `UPDATED`, `FAILED`. An unchange
 
 ## Task 2: Update process
 
-1. `doc_id` is stable for the path while SHA-256 `checksum` identifies the bytes, so each scan can distinguish unchanged and changed PDFs.
+1. `doc_id` is stable for the path while SHA-256 `checksum` identifies the bytes, so each scan can distinguish unchanged and changed PDFs. An unchanged file is skipped before it is even parsed.
 2. The update extracts and chunks the changed PDF using `max(stored version) + 1`; the prior chunks remain in place while the replacement chunks are prepared.
-3. `PgVectorChunkRepository.replaceDocument` adds the replacement chunks and deletes chunks with older checksums inside one Spring-managed PostgreSQL transaction. If embedding, insertion, or deletion fails, PostgreSQL rolls back both operations.
+3. `PgVectorChunkRepository.replaceDocument` takes a per-document advisory lock, adds the replacement chunks (embedding included) and deletes chunks with any other checksum, all inside one Spring-managed PostgreSQL transaction. Other connections keep seeing the old version until the commit, then only the new one. If embedding, insertion, or deletion fails, PostgreSQL rolls back both operations.
 4. After a successful commit, the result reports `UPDATED` and the replacement chunk count. A subsequent scan with the same bytes reports `SKIPPED_UNCHANGED`.
 
-The existing database and vector-store configuration are sufficient; no extra secrets or settings are required. Task 2 behavior is covered by tests for successful replacement, updated chunk count/version, failed mid-update rollback semantics, and retry after failure.
+Demo: `docs/task2-demo/sample-tables-v2.pdf` is a changed version of `resources/sample-tables.pdf` (higher fees, two more categories, one more region, a new section). Copy it over `resources/sample-tables.pdf` and call `POST /ingest-static/ingest/file?name=sample-tables.pdf`: the result is `UPDATED`, version 2, 5 chunks (was 4). It is kept outside `resources/` on purpose: a copy inside would be ingested as a second document.
+
+## Tests
+
+```powershell
+mvn -pl ingest-static -am test
+```
+
+* **Unit tests** (42): chunking, cleaning, PDF extraction, the ingestion service with an in-memory store.
+* **Integration tests** (6, `PgVectorIngestionIntegrationTest`): the real Spring context, `PgVectorStore` and transactions on a real PostgreSQL + pgvector database; only the embedding model is replaced by a deterministic fake, so Ollama is not needed. They start a `pgvector/pgvector:pg16` container when Docker is running, or use an existing database when `IT_DB_URL`, `IT_DB_USER` and `IT_DB_PASSWORD` are set (it needs the `vector`, `hstore` and `uuid-ossp` extensions, as in `init-db/`). Without either they are reported as skipped.
+
+| Integration test | Proves |
+|---|---|
+| `sampleSetIsIngestedEndToEndWithFullMetadataOnEveryChunk` | the three sample PDFs end to end; every row has all six metadata keys and an embedding; table rows keep their columns |
+| `reRunningTheSameFilesCreatesNoDuplicates` | second scan is `SKIPPED_UNCHANGED`, row count unchanged, no duplicate `(doc_id, chunk_index)` |
+| `changedFileIsDetectedAndChunkCountAfterUpdateMatchesExpected` | changed checksum is detected; **after the update the stored chunk count equals the expected count**; only the new checksum and version 2 remain |
+| `readersNeverSeeAMixOrAnEmptyResultDuringAnUpdate` | while the update has already inserted new rows, another connection still sees exactly the old version (never a mix, never empty) |
+| `failureMidUpdateLeavesThePreviousVersionIntact` | embedding fails after part of the new version was inserted: the table is byte-for-byte the same as before; a retry then succeeds |
+| `failureDuringFirstIngestStoresNothingAndCanBeRetried` | a failed first ingest leaves no partial document |
 
 ## Test results
 
-Environment: Windows (10.0.26300), Docker Desktop, Ollama local, 2026-11-23.
+Environment: Linux, Java 21, Maven 3.9, PostgreSQL 16 + pgvector 0.6, 2026-12-06.
 
 | Check | Result |
 |---|---|
-| `docker compose up --build -d`: all six images build (main and test sources compile) | OK (about 100 s) |
-| Startup order: pgvector, eureka, ingest-static healthy; gateway and the other services started | OK |
-| Startup scan: 3 PDFs found and ingested | OK |
-| `sample-policy.pdf`: 4 pages, 8 chunks | OK |
-| `sample-tables.pdf`: 2 pages, 4 chunks | OK |
-| `sample-two-columns.pdf`: 3 pages, 8 chunks | OK |
-| Database counts per source (8 / 4 / 8, total 20) match the logs | OK |
-| Missing file: `POST /ingest/file?name=nope.pdf` returns 400 `{"error":"File not found: nope.pdf"}` | OK |
+| `mvn -pl ingest-static -am test`: 48 tests (42 unit + 6 integration on real pgvector) | OK, 0 failures |
+| Integration tests fail when `@Transactional` is removed from `replaceDocument` (3 of 6 fail), so they really test atomicity | OK |
+| Service jar started against PostgreSQL: startup scan ingests 3 PDFs (8 / 4 / 8 chunks) | OK |
+| Every stored row has `doc_id`, `version`, `source`, `page`, `chunk_index`, `checksum` (SQL check: 0 rows missing a key) | OK |
+| Re-run: all `SKIPPED_UNCHANGED`, count stays 20 | OK |
+| Update `sample-tables.pdf` to v2: `UPDATED`, version 2, 5 chunks; re-run skips it | OK |
+| Update while the embedding service is down: HTTP 400 "previous chunks were retained", old 4 chunks still there; retry succeeds | OK |
+| Broken file in the folder: reported `FAILED`, the other files continue | OK |
+| Missing file: HTTP 400 `{"error":"File not found: nope.pdf"}` | OK |
+| Manual check of 20 random chunks (`GET /ingest/sample?count=20`): no broken or garbled text, tables keep columns, columns not interleaved | OK, see [docs/manual-check-20-chunks.md](docs/manual-check-20-chunks.md) |
 
-Still to confirm and sign off by the team (see the runbook, sections 6 to 9):
+Embeddings in this run came from a local stand-in for Ollama, because Ollama could not be installed in the test environment. The stored text does not depend on the embedding model, but run the stack once with real Ollama (`docker compose up`) before the demo.
 
-- [ ] Re-run creates no duplicates (`SKIPPED_UNCHANGED`, count stays 20)
-- [ ] Broken file does not stop the batch
-- [ ] Manual check of 20 random chunks: no broken or garbled text; tables and columns look right. _Reviewer / date / result:_ ..........
-- [ ] Review the remaining module test failures in `StructureAwareChunkerTest.garbledPageIsSkippedAndOthersAreKept` and `TextCleanerTest.textFullOfReplacementCharactersIsGarbled`; focused `IngestionServiceTest` currently passes all 10 tests.
-
-## Acceptance criteria (Task 1)
+## Acceptance criteria
 
 | Criterion | Where |
 |---|---|
-| Sample PDFs incl. tables and multiple columns ingested end to end | `resources/`, startup scan |
-| Full metadata schema on every chunk | `Chunk.metadata()`; test `ingestsAPdfWithFullMetadataOnEveryChunk`; SQL check in the runbook |
+| **Task 1** | |
+| Sample PDFs incl. tables and multiple columns ingested end to end | `resources/` (`sample-tables.pdf`, `sample-two-columns.pdf`, `sample-policy.pdf`), startup scan; `sampleSetIsIngestedEndToEndWithFullMetadataOnEveryChunk` |
+| Full metadata schema on every chunk | `Chunk.metadata()`; `ingestsAPdfWithFullMetadataOnEveryChunk`, `sampleSetIsIngestedEndToEndWithFullMetadataOnEveryChunk` |
 | Chunk size, overlap, embedding model configurable and documented | Configuration table above |
-| Re-running the same file creates no duplicates | tests `reRunningTheSameFileCreatesNoDuplicates`, `storingTheSameChunksTwiceStillGivesNoDuplicates`; runbook section 6 |
-| Manual check of 20 random chunks | `GET /ingest/sample?count=20` or SQL in the runbook |
-| Changed checksum replaces chunks and increments version | `changedFileIsDetectedAndAtomicallyReplacesOldChunks` |
-| Failed update preserves old chunks and can be retried | `failedUpdateRetainsPreviousChunksAndCanBeRetried` |
-| Success and failure path tests; errors and key events logged; no secrets | `ingest-static/src/test` (35 tests), SLF4J logging, `.gitignore` + `.env.example` |
+| Re-running the same file creates no duplicates | `reRunningTheSameFileCreatesNoDuplicates`, `reRunningTheSameFilesCreatesNoDuplicates` (real DB) |
+| Manual check of 20 random chunks shows no broken or garbled text | `GET /ingest/sample?count=20`; result in `docs/manual-check-20-chunks.md` |
+| **Task 2** | |
+| Changed file detected by checksum, unchanged file skipped | `changedFileIsDetectedAndChunkCountAfterUpdateMatchesExpected`, `reRunningTheSameFilesCreatesNoDuplicates` |
+| Old chunks replaced atomically: never a mix, never empty | `replaceDocument` (one transaction + advisory lock); `readersNeverSeeAMixOrAnEmptyResultDuringAnUpdate` |
+| Failure mid-update leaves the previous version intact | `failureMidUpdateLeavesThePreviousVersionIntact`, `failedUpdateRetainsPreviousChunksAndCanBeRetried` |
+| Test confirms chunk count after the update matches the expected count | `changedFileIsDetectedAndChunkCountAfterUpdateMatchesExpected` (expected count computed independently from the new file) |
 
 ## Known limits
 
-* Table and column detection are heuristics. Tables whose cells PDFBox returns on separate lines are stored as running text (no data lost). If this shows up in the manual check, the fix is the `setSortByPosition` setting in `PdfPageExtractor`.
+* Table and column detection are heuristics. Tables whose cells PDFBox returns on separate lines, or whose columns are closer than one font size, are stored as running text (no data lost).
 * Scanned PDFs (images only) are rejected with a clear message; there is no OCR.
 * The PDFBox warning `Using fallback font LiberationSans` is harmless: the container lacks the PDF's standard font and uses a substitute; text extraction is not affected.
 * Deleting documents and the manifest are Story 1 Tasks 3 and 4.
 
 ## Definition of done (baseline), for the team
 - [ ] Code reviewed and merged to main
-- [ ] Tests pass
-- [ ] No secrets in the repository
-- [ ] README updated
+- [x] Tests pass (48/48, see Test results)
+- [x] No secrets in the repository (only local placeholders in `.env.example`)
+- [x] README updated
 - [ ] Demo to the product owner

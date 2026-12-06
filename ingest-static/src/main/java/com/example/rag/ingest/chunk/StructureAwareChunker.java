@@ -8,6 +8,7 @@ import org.slf4j.LoggerFactory;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
@@ -17,7 +18,8 @@ import java.util.regex.Pattern;
  *   <li>a table is kept together and only split between rows, if it is too big;</li>
  *   <li>paragraphs are split on sentence boundaries;</li>
  *   <li>consecutive chunks of the same section share an overlap taken from the end of the previous one;</li>
- *   <li>chunks never cross a page boundary, so the page metadata is always exact.</li>
+ *   <li>chunks never cross a page boundary, so the page metadata is always exact; the only exception is
+ *       a sentence that runs over a page break, which is completed on the page where it starts.</li>
  * </ul>
  * Sizes are approximate tokens (1 token ~ 4 characters). No chunk is larger than {@code maxTokens}.
  */
@@ -30,11 +32,15 @@ public class StructureAwareChunker {
     private static final int MIN_SIZE = 100;
 
     private static final Pattern SENTENCE_END = Pattern.compile("(?<=[.!?])\\s+(?=[\\p{Lu}\\d])");
-    private static final Pattern WIDE_SEPARATOR = Pattern.compile("\\t+| {2,}|\\s*\\|\\s*");
+    private static final Pattern WIDE_SEPARATOR = Pattern.compile("\\s*\\t[\\s\\t]*| {2,}|\\s*\\|\\s*");
     private static final Pattern NUMBERED_HEADING = Pattern.compile(
             "^(?:\\d+(?:\\.\\d+){0,3}\\.?|[IVX]+\\.|(?:Chapter|Section|Article|Appendix)\\s+\\w+[.:]?)\\s+\\p{Lu}.{0,90}$");
     private static final Pattern NUMERIC_CELL = Pattern.compile("^[-+$\u20AC\u00A3]?\\d[\\d.,%]*$");
     private static final Pattern WHITESPACE = Pattern.compile("\\s+");
+    /** End of the first sentence: a full stop, question or exclamation mark before a space or the end. */
+    private static final Pattern SENTENCE_STOP = Pattern.compile("[.!?](?=\\s|$)");
+    /** Longest sentence tail moved back to the previous page. */
+    private static final int MAX_CARRIED_CHARS = 400;
 
     private enum Type { HEADING, PARAGRAPH, TABLE }
 
@@ -69,13 +75,23 @@ public class StructureAwareChunker {
     public List<Chunk> chunk(String docId, int version, String source, String checksum, List<PageText> pages) {
         List<Chunk> result = new ArrayList<>();
         String section = null;
+        // A heading at the very bottom of a page, with its text on the next page.
+        String orphanHeading = null;
         int index = 0;
+        List<String> texts = new ArrayList<>(pages.size());
         for (PageText page : pages) {
             if (TextCleaner.isGarbled(page.text())) {
                 log.warn("Skipping garbled page {} of {}", page.page(), source);
-                continue;
+                texts.add("");
+            } else {
+                texts.add(TextCleaner.clean(page.text()));
             }
-            String cleaned = TextCleaner.clean(page.text());
+        }
+        completeSentencesAcrossPages(texts);
+
+        for (int p = 0; p < pages.size(); p++) {
+            PageText page = pages.get(p);
+            String cleaned = texts.get(p);
             if (cleaned.isBlank()) {
                 log.debug("Page {} of {} has no text", page.page(), source);
                 continue;
@@ -84,6 +100,10 @@ public class StructureAwareChunker {
             List<Draft> drafts = new ArrayList<>();
             StringBuilder buffer = new StringBuilder();
             boolean hasBody = false;
+            if (orphanHeading != null) {
+                buffer.append(orphanHeading);
+                orphanHeading = null;
+            }
 
             for (Block block : parseBlocks(cleaned)) {
                 if (block.type() == Type.HEADING) {
@@ -117,6 +137,8 @@ public class StructureAwareChunker {
             }
             if (hasBody) {
                 drafts.add(new Draft(buffer.toString().strip(), section));
+            } else if (section != null && buffer.toString().strip().equals(section)) {
+                orphanHeading = section;
             }
 
             for (Draft draft : drafts) {
@@ -128,6 +150,37 @@ public class StructureAwareChunker {
         }
         log.info("Chunked {} into {} chunks (size={}, overlap={})", source, result.size(), maxTokens, overlapTokens);
         return result;
+    }
+
+    /**
+     * When a sentence runs over a page break, the words before its full stop on the next page are
+     * moved to the end of the previous page. Otherwise the first chunk of the next page would start
+     * with a sentence fragment. The chunk keeps the page where the sentence starts.
+     */
+    private void completeSentencesAcrossPages(List<String> texts) {
+        for (int p = 0; p + 1 < texts.size(); p++) {
+            String current = texts.get(p);
+            String next = texts.get(p + 1);
+            if (current.isBlank() || next.isBlank() || !endsMidSentence(current)
+                    || !Character.isLowerCase(next.codePointAt(0))) {
+                continue;
+            }
+            Matcher end = SENTENCE_STOP.matcher(next);
+            if (!end.find() || end.end() > MAX_CARRIED_CHARS || next.substring(0, end.end()).contains("\n\n")) {
+                continue;
+            }
+            texts.set(p, current + " " + WHITESPACE.matcher(next.substring(0, end.end())).replaceAll(" "));
+            texts.set(p + 1, next.substring(end.end()).strip());
+        }
+    }
+
+    private boolean endsMidSentence(String text) {
+        String lastLine = text.substring(text.lastIndexOf('\n') + 1).strip();
+        return !lastLine.isEmpty()
+                && !lastLine.matches(".*[.!?:;)\"\u201D]$")
+                && !isHeading(lastLine)
+                && !isWideTableRow(lastLine)
+                && !isNumericRow(lastLine);
     }
 
     // ---------- structure detection ----------
@@ -197,7 +250,10 @@ public class StructureAwareChunker {
         if (cells.length < 3 || cells.length > 8) {
             return false;
         }
-        return Arrays.stream(cells).anyMatch(c -> NUMERIC_CELL.matcher(c).matches());
+        // Prose such as "Records must be kept for at least 3" has one number among many words;
+        // a data row such as "North 100 200 300" is mostly numbers.
+        long numeric = Arrays.stream(cells).filter(c -> NUMERIC_CELL.matcher(c).matches()).count();
+        return numeric * 3 >= cells.length;
     }
 
     private String formatRow(String line) {
@@ -287,6 +343,11 @@ public class StructureAwareChunker {
         int newline = tail.indexOf('\n');
         if (newline >= 0 && newline < tail.length() / 2) {
             return tail.substring(newline + 1).strip();
+        }
+        // Otherwise prefer starting on a sentence, if that still leaves most of the overlap.
+        Matcher sentence = SENTENCE_END.matcher(tail);
+        if (sentence.find() && sentence.end() < tail.length() / 2) {
+            return tail.substring(sentence.end()).strip();
         }
         int firstBreak = indexOfWhitespace(tail);
         if (firstBreak >= 0 && firstBreak < tail.length() - 1) {

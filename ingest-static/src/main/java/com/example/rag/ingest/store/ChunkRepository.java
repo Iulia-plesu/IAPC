@@ -13,13 +13,16 @@ public interface ChunkRepository {
 
     int latestVersionByDocId(String docId);
 
-    /** Embeds and stores the chunks. Chunks with the same id overwrite each other. */
+    /** Embeds and stores the chunks in one transaction. Chunks with the same id overwrite each other. */
     void saveAll(List<Chunk> chunks);
 
-    /** Stores the new version and removes older versions as one atomic operation. */
+    /**
+     * Stores the chunks as the only version of the document: inserts them and removes chunks with
+     * any other checksum, as one atomic operation. Used for new and for changed documents.
+     */
     void replaceDocument(String docId, List<Chunk> chunks);
 
-    /** Removes every chunk of a document (used to clean up after a failed ingest). */
+    /** Removes every chunk of a document. */
     int deleteByDocId(String docId);
 
     long countByDocId(String docId);

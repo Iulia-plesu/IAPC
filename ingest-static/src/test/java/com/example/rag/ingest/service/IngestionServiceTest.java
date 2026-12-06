@@ -138,17 +138,18 @@ class IngestionServiceTest {
     }
 
     @Test
-    void failedStorageRemovesPartialChunks() throws IOException {
+    void failedFirstIngestStoresNothing() throws IOException {
         policyPdf("policy.pdf", "retention");
-        repository.failOnSave = true;
+        repository.failOnReplace = true;
 
         assertThatThrownBy(() -> service.ingestByName("policy.pdf"))
                 .isInstanceOf(IngestException.class)
-                .hasMessageContaining("policy.pdf");
+                .hasMessageContaining("policy.pdf")
+                .hasMessageContaining("nothing was stored");
         assertThat(repository.byId).isEmpty();
 
         // after the failure a retry works, because no half-stored document was left behind
-        repository.failOnSave = false;
+        repository.failOnReplace = false;
         assertThat(service.ingestByName("policy.pdf").status()).isEqualTo(Status.INGESTED);
     }
 
