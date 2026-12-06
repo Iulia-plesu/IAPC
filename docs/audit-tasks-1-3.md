@@ -1,4 +1,4 @@
-# Audit: Epic 1, Story 1, Tasks 1 and 2
+# Audit: Epic 1, Story 1, Tasks 1, 2 and 3
 
 Audit date: 2026-12-06. Baseline: `main` at `1923921` (merge of PR #2).
 
@@ -32,3 +32,14 @@ Audit date: 2026-12-06. Baseline: `main` at `1923921` (merge of PR #2).
 
 * Run once with real Ollama (`docker compose up --build -d`) and repeat the 20-chunk check; the run here used a local stand-in for the embedding model.
 * Review, merge, and demo (Definition of done).
+
+## Task 3: Delete process (added 2026-12-06)
+
+| Criterion | Status | Proof |
+|---|---|---|
+| Deleting by doc_id removes all of its chunks | Met | `deletingByDocIdRemovesAllItsChunksAndTheOrphanCheckReportsZero`, `deletingAnUpdatedDocumentRemovesEveryVersion` (real pgvector) |
+| A query about the deleted content no longer returns it | Met | `aQueryAboutDeletedContentNoLongerReturnsIt` (similarity search before and after) |
+| An orphan check reports zero leftover vectors | Met | orphan report in every delete result and at `GET /ingest/orphans`; `orphanCheckFindsLeftoverVectors` proves it finds real leftovers |
+| Deleting a non-existent document is safe and returns a clear message | Met | HTTP 404, `NOT_FOUND`, "No document with doc_id ... exists; nothing was deleted"; table unchanged |
+
+Added: `DeletionService`, `DeleteResult`, `OrphanReport`, `DocumentSummary`, `DocumentController` (`/ingest/documents`, `/ingest/orphans`, `/ingest/search`), `ChunkRepository.deleteDocument/sourceOf/documents/orphanCheck`, 7 unit tests and 5 integration tests. 60 of 60 tests pass.

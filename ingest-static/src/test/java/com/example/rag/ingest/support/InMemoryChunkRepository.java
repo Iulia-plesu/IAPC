@@ -2,11 +2,15 @@ package com.example.rag.ingest.support;
 
 import com.example.rag.ingest.model.Chunk;
 import com.example.rag.ingest.store.ChunkRepository;
+import com.example.rag.ingest.store.DocumentSummary;
+import com.example.rag.ingest.store.OrphanReport;
 import com.example.rag.ingest.store.StoredChunk;
 
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
+import java.util.stream.Collectors;
 
 /** Test double: same id overwrites, like the real vector store. */
 public class InMemoryChunkRepository implements ChunkRepository {
@@ -79,5 +83,32 @@ public class InMemoryChunkRepository implements ChunkRepository {
         return byId.entrySet().stream().limit(count)
                 .map(e -> new StoredChunk(e.getKey(), e.getValue().text(), e.getValue().metadata("test").toString()))
                 .toList();
+    }
+
+    @Override
+    public int deleteDocument(String docId) {
+        return deleteByDocId(docId);
+    }
+
+    @Override
+    public Optional<String> sourceOf(String docId) {
+        return byId.values().stream().filter(c -> c.docId().equals(docId)).map(Chunk::source).findFirst();
+    }
+
+    @Override
+    public List<DocumentSummary> documents() {
+        return byId.values().stream().collect(Collectors.groupingBy(Chunk::docId, LinkedHashMap::new, Collectors.toList()))
+                .values().stream()
+                .map(cs -> new DocumentSummary(cs.get(0).docId(), cs.get(0).source(), cs.get(0).version(),
+                        cs.get(0).checksum(), cs.size()))
+                .toList();
+    }
+
+    @Override
+    public OrphanReport orphanCheck() {
+        Map<String, Integer> latest = new LinkedHashMap<>();
+        byId.values().forEach(c -> latest.merge(c.docId(), c.version(), Math::max));
+        long stale = byId.values().stream().filter(c -> c.version() < latest.get(c.docId())).count();
+        return new OrphanReport(byId.size(), 0, 0, stale, stale);
     }
 }
