@@ -3,9 +3,13 @@ package com.example.rag.ingest.support;
 import com.example.rag.ingest.model.Chunk;
 import com.example.rag.ingest.store.ChunkRepository;
 import com.example.rag.ingest.store.DocumentSummary;
+import com.example.rag.ingest.store.DriftReport;
+import com.example.rag.ingest.store.ManifestEntry;
 import com.example.rag.ingest.store.OrphanReport;
 import com.example.rag.ingest.store.StoredChunk;
 
+import java.time.OffsetDateTime;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -16,6 +20,7 @@ import java.util.stream.Collectors;
 public class InMemoryChunkRepository implements ChunkRepository {
 
     public final Map<String, Chunk> byId = new LinkedHashMap<>();
+    public final Map<String, ManifestEntry> manifest = new LinkedHashMap<>();
     public boolean failOnSave;
     public boolean failOnReplace;
     public int saveCalls;
@@ -64,10 +69,14 @@ public class InMemoryChunkRepository implements ChunkRepository {
         }
         byId.clear();
         byId.putAll(replacement);
+        Chunk first = chunks.get(0);
+        manifest.put(docId, new ManifestEntry(docId, first.source(), first.checksum(), first.version(),
+                "test-embedding-model", 768, chunks.size(), OffsetDateTime.now(), OffsetDateTime.now()));
     }
 
     @Override
     public int deleteByDocId(String docId) {
+        manifest.remove(docId);
         int before = byId.size();
         byId.values().removeIf(c -> c.docId().equals(docId));
         return before - byId.size();
@@ -110,5 +119,51 @@ public class InMemoryChunkRepository implements ChunkRepository {
         byId.values().forEach(c -> latest.merge(c.docId(), c.version(), Math::max));
         long stale = byId.values().stream().filter(c -> c.version() < latest.get(c.docId())).count();
         return new OrphanReport(byId.size(), 0, 0, stale, stale);
+    }
+
+    @Override
+    public List<ManifestEntry> manifest() {
+        return List.copyOf(manifest.values());
+    }
+
+    @Override
+    public Optional<ManifestEntry> manifestEntry(String docId) {
+        return Optional.ofNullable(manifest.get(docId));
+    }
+
+    @Override
+    public boolean backfillManifest(String docId) {
+        List<Chunk> chunks = byId.values().stream().filter(c -> c.docId().equals(docId)).toList();
+        if (chunks.isEmpty() || manifest.containsKey(docId)) {
+            return false;
+        }
+        Chunk first = chunks.get(0);
+        manifest.put(docId, new ManifestEntry(docId, first.source(), first.checksum(), first.version(),
+                "test-embedding-model", 768, chunks.size(), OffsetDateTime.now(), OffsetDateTime.now()));
+        return true;
+    }
+
+    @Override
+    public int vectorDimensions() {
+        return 768;
+    }
+
+    @Override
+    public DriftReport reconcile() {
+        List<DriftReport.Drift> drift = new ArrayList<>();
+        Map<String, List<Chunk>> stored = byId.values().stream()
+                .collect(Collectors.groupingBy(Chunk::docId, LinkedHashMap::new, Collectors.toList()));
+        for (ManifestEntry e : manifest.values()) {
+            List<Chunk> cs = stored.get(e.docId());
+            if (cs == null) {
+                drift.add(new DriftReport.Drift(e.docId(), e.source(), "MISSING_IN_VECTOR_STORE", "", ""));
+            } else if (cs.size() != e.chunkCount()) {
+                drift.add(new DriftReport.Drift(e.docId(), e.source(), "CHUNK_COUNT",
+                        String.valueOf(e.chunkCount()), String.valueOf(cs.size())));
+            }
+        }
+        stored.keySet().stream().filter(id -> !manifest.containsKey(id)).forEach(id ->
+                drift.add(new DriftReport.Drift(id, null, "MISSING_IN_MANIFEST", "", "")));
+        return new DriftReport(manifest.size(), stored.size(), 768, drift);
     }
 }

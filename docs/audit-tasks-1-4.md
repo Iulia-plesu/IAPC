@@ -1,4 +1,4 @@
-# Audit: Epic 1, Story 1, Tasks 1, 2 and 3
+# Audit: Epic 1, Story 1, Tasks 1 to 4
 
 Audit date: 2026-12-06. Baseline: `main` at `1923921` (merge of PR #2).
 
@@ -43,3 +43,13 @@ Audit date: 2026-12-06. Baseline: `main` at `1923921` (merge of PR #2).
 | Deleting a non-existent document is safe and returns a clear message | Met | HTTP 404, `NOT_FOUND`, "No document with doc_id ... exists; nothing was deleted"; table unchanged |
 
 Added: `DeletionService`, `DeleteResult`, `OrphanReport`, `DocumentSummary`, `DocumentController` (`/ingest/documents`, `/ingest/orphans`, `/ingest/search`), `ChunkRepository.deleteDocument/sourceOf/documents/orphanCheck`, 7 unit tests and 5 integration tests. 60 of 60 tests pass.
+
+## Task 4: Manifest and re-index (added 2026-12-06)
+
+| Criterion | Status | Proof |
+|---|---|---|
+| The manifest records doc_id, checksum, version, timestamp, embedding model and chunk count | Met | table `ingest_manifest` (plus source, dimensions, `ingested_at`, `indexed_at`), written in the same transaction as the chunks; `manifestRecordsEveryFieldForEachDocument`, `manifestFollowsUpdatesFailuresAndDeletes` |
+| A reconciliation script shows zero drift between manifest and vector database | Met | `scripts/reconcile.ps1`, `scripts/reconcile.sql`, `GET /ingest/manifest/reconcile`; `reconciliationShowsZeroDriftAndCatchesRealDrift` proves it also finds drift |
+| A full re-index with a different embedding model works on the sample set | Met | `ReindexService` (one transaction, new `vector(N)` table, HNSW index rebuilt); automatic at startup when the model or size changes, or `POST /ingest/reindex`; `fullReindexWithADifferentEmbeddingModelWorksOnTheSampleSet` (768 to 384), `failedReindexLeavesTheOldIndexIntact` |
+
+Added: `EmbeddingSettings`, `ManifestEntry`, `DriftReport`, `ReindexService`, `ReindexResult`, `ManifestController`, `scripts/reconcile.ps1`, `scripts/reconcile.sql`, 1 unit test and 6 integration tests. 67 of 67 tests pass.

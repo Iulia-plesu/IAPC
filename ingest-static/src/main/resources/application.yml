@@ -57,6 +57,5 @@ app:
   ingest:
     # Scan the resources folder once when the service is ready.
     on-startup: ${APP_INGEST_ON_STARTUP:true}
-  # Manifest of what was ingested (doc_id, checksum, version, embedding model, chunk count)
-  manifest:
-    enabled: true
+    # Task 4: if the stored vectors were made with another model or size, re-index them all first.
+    reindex-on-model-change: ${APP_REINDEX_ON_MODEL_CHANGE:true}
