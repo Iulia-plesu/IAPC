@@ -3,6 +3,7 @@ package com.example.rag.ingest.store;
 import com.example.rag.ingest.model.Chunk;
 
 import java.util.List;
+import java.util.Optional;
 
 /** Storage port for chunks. The real implementation uses pgvector; tests use a map. */
 public interface ChunkRepository {
@@ -24,6 +25,23 @@ public interface ChunkRepository {
 
     /** Removes every chunk of a document. */
     int deleteByDocId(String docId);
+
+    /**
+     * Removes every chunk of a document in one transaction, under the same per-document lock as
+     * ingestion, so a delete never interleaves with an update of the same document.
+     *
+     * @return the number of chunks removed (0 if the document does not exist)
+     */
+    int deleteDocument(String docId);
+
+    /** The source file name stored with the document's chunks, if the document exists. */
+    Optional<String> sourceOf(String docId);
+
+    /** Every stored document, one line per doc_id. */
+    List<DocumentSummary> documents();
+
+    /** Looks for vectors that no document owns any more. See {@link OrphanReport}. */
+    OrphanReport orphanCheck();
 
     long countByDocId(String docId);
 

@@ -1,4 +1,4 @@
-# EduPulse AI RAG platform: Epic 1, Story 1: Static PDF ingestion and updates
+# EduPulse AI RAG platform: Epic 1, Story 1: Static PDF ingestion, updates and deletes
 
 Maven multi-module project: Spring Boot 4.0.7, Spring Cloud 2025.1.2, Spring AI 2.0.0, Java 21, PostgreSQL + pgvector, Ollama (embeddings).
 Modules: `eureka-server`, `api-gateway`, `ingest-static` (this task), and placeholders `ingest-dynamic`, `retrieval-pre`, `retrieval-post` for the next stories.
@@ -64,6 +64,11 @@ The `if` guard keeps an existing `.env` from being overwritten. Ollama must be r
 | `POST /ingest-static/ingest/scan` | ingest every PDF in the resources folder |
 | `POST /ingest-static/ingest/file?name=<file.pdf>` | ingest one PDF |
 | `GET  /ingest-static/ingest/sample?count=20` | random stored chunks for the manual quality check (max 100) |
+| `GET  /ingest-static/ingest/documents` | stored documents: `docId`, source, version, checksum, chunk count |
+| `DELETE /ingest-static/ingest/documents/{docId}` | delete all chunks of a document (Task 3) |
+| `DELETE /ingest-static/ingest/documents?name=<file.pdf>` | same, by file name |
+| `GET  /ingest-static/ingest/orphans` | orphan check over the whole table |
+| `GET  /ingest-static/ingest/search?q=<text>&k=5` | similarity search, to confirm deleted content is no longer returned |
 
 Status values: `INGESTED`, `SKIPPED_UNCHANGED`, `UPDATED`, `FAILED`. An unchanged checksum skips extraction and storage; an update increments the stored document version. Errors for a single file return HTTP 400 with `{"error": "..."}`. A batch scan logs and reports a failed file while continuing with the remaining PDFs.
 
@@ -76,14 +81,30 @@ Status values: `INGESTED`, `SKIPPED_UNCHANGED`, `UPDATED`, `FAILED`. An unchange
 
 Demo: `docs/task2-demo/sample-tables-v2.pdf` is a changed version of `resources/sample-tables.pdf` (higher fees, two more categories, one more region, a new section). Copy it over `resources/sample-tables.pdf` and call `POST /ingest-static/ingest/file?name=sample-tables.pdf`: the result is `UPDATED`, version 2, 5 chunks (was 4). It is kept outside `resources/` on purpose: a copy inside would be ingested as a second document.
 
+## Task 3: Delete process
+
+1. `DELETE /ingest/documents/{docId}` (or `?name=file.pdf`, which computes the same `doc_id`) looks the document up. If no chunk has that `doc_id`, nothing changes and the answer is HTTP 404 with `"status": "NOT_FOUND"` and `"message": "No document with doc_id ... exists; nothing was deleted"`. Deleting twice is therefore safe.
+2. `PgVectorChunkRepository.deleteDocument` removes every chunk with that `doc_id` (all versions) in one transaction, under the same per-document advisory lock as ingestion, so a delete never interleaves with an update of the same document.
+3. Afterwards the service counts the rows still carrying the `doc_id` (must be 0) and runs the **orphan check** over the whole table. An orphaned vector is a row no document owns any more: a row missing one of the six metadata keys, a row without an embedding, or a row of an older version of a document that has a newer one (left by an interrupted, non-atomic update; the old code could leave these). The result reports each count and `orphanVectors`; the same check is available at `GET /ingest/orphans`.
+4. The answer is HTTP 200 with `"status": "DELETED"`, `deletedChunks`, `remainingChunks: 0` and the orphan report. If the PDF is still in the resources folder, the message says so: the next scan would ingest it again, so remove the file to delete the document for good. The delete never touches the file itself (the folder is mounted read-only).
+
+Example (PowerShell):
+
+```powershell
+Invoke-RestMethod http://localhost:8080/ingest-static/ingest/documents
+Invoke-RestMethod -Method Delete http://localhost:8080/ingest-static/ingest/documents/doc-dc2087d85183ba30
+Invoke-RestMethod http://localhost:8080/ingest-static/ingest/orphans
+Invoke-RestMethod "http://localhost:8080/ingest-static/ingest/search?q=Category 1 Team A cost per GB&k=5"
+```
+
 ## Tests
 
 ```powershell
 mvn -pl ingest-static -am test
 ```
 
-* **Unit tests** (42): chunking, cleaning, PDF extraction, the ingestion service with an in-memory store.
-* **Integration tests** (6, `PgVectorIngestionIntegrationTest`): the real Spring context, `PgVectorStore` and transactions on a real PostgreSQL + pgvector database; only the embedding model is replaced by a deterministic fake, so Ollama is not needed. They start a `pgvector/pgvector:pg16` container when Docker is running, or use an existing database when `IT_DB_URL`, `IT_DB_USER` and `IT_DB_PASSWORD` are set (it needs the `vector`, `hstore` and `uuid-ossp` extensions, as in `init-db/`). Without either they are reported as skipped.
+* **Unit tests** (49): chunking, cleaning, PDF extraction, the ingestion service with an in-memory store.
+* **Integration tests** (11, `PgVectorIngestionIntegrationTest`): the real Spring context, `PgVectorStore` and transactions on a real PostgreSQL + pgvector database; only the embedding model is replaced by a deterministic fake, so Ollama is not needed. They start a `pgvector/pgvector:pg16` container when Docker is running, or use an existing database when `IT_DB_URL`, `IT_DB_USER` and `IT_DB_PASSWORD` are set (it needs the `vector`, `hstore` and `uuid-ossp` extensions, as in `init-db/`). Without either they are reported as skipped.
 
 | Integration test | Proves |
 |---|---|
@@ -93,6 +114,11 @@ mvn -pl ingest-static -am test
 | `readersNeverSeeAMixOrAnEmptyResultDuringAnUpdate` | while the update has already inserted new rows, another connection still sees exactly the old version (never a mix, never empty) |
 | `failureMidUpdateLeavesThePreviousVersionIntact` | embedding fails after part of the new version was inserted: the table is byte-for-byte the same as before; a retry then succeeds |
 | `failureDuringFirstIngestStoresNothingAndCanBeRetried` | a failed first ingest leaves no partial document |
+| `deletingByDocIdRemovesAllItsChunksAndTheOrphanCheckReportsZero` | delete removes every chunk of the document and nothing else; orphan check reports 0 |
+| `aQueryAboutDeletedContentNoLongerReturnsIt` | a similarity search that returned the chunk as top hit no longer returns anything from the deleted document |
+| `deletingANonExistentDocumentIsSafeAndReturnsAClearMessage` | unknown `doc_id`: `NOT_FOUND`, clear message, table unchanged row for row |
+| `deletingAnUpdatedDocumentRemovesEveryVersion` | delete by file name after an update leaves 0 rows |
+| `orphanCheckFindsLeftoverVectors` | the check is not trivially zero: it finds a stale-version row and a row without `doc_id` |
 
 ## Test results
 
@@ -100,7 +126,7 @@ Environment: Linux, Java 21, Maven 3.9, PostgreSQL 16 + pgvector 0.6, 2026-12-06
 
 | Check | Result |
 |---|---|
-| `mvn -pl ingest-static -am test`: 48 tests (42 unit + 6 integration on real pgvector) | OK, 0 failures |
+| `mvn -pl ingest-static -am test`: 60 tests (49 unit + 11 integration on real pgvector) | OK, 0 failures |
 | Integration tests fail when `@Transactional` is removed from `replaceDocument` (3 of 6 fail), so they really test atomicity | OK |
 | Service jar started against PostgreSQL: startup scan ingests 3 PDFs (8 / 4 / 8 chunks) | OK |
 | Every stored row has `doc_id`, `version`, `source`, `page`, `chunk_index`, `checksum` (SQL check: 0 rows missing a key) | OK |
@@ -109,6 +135,7 @@ Environment: Linux, Java 21, Maven 3.9, PostgreSQL 16 + pgvector 0.6, 2026-12-06
 | Update while the embedding service is down: HTTP 400 "previous chunks were retained", old 4 chunks still there; retry succeeds | OK |
 | Broken file in the folder: reported `FAILED`, the other files continue | OK |
 | Missing file: HTTP 400 `{"error":"File not found: nope.pdf"}` | OK |
+| Task 3 via REST: `DELETE /ingest/documents/{docId}` removes 4 of 4 chunks, `remainingChunks` 0, orphan check 0; the search that returned the deleted chunk (score 1.0) no longer returns it; deleting again gives HTTP 404 `NOT_FOUND` "nothing was deleted"; delete by name works | OK |
 | Manual check of 20 random chunks (`GET /ingest/sample?count=20`): no broken or garbled text, tables keep columns, columns not interleaved | OK, see [docs/manual-check-20-chunks.md](docs/manual-check-20-chunks.md) |
 
 Embeddings in this run came from a local stand-in for Ollama, because Ollama could not be installed in the test environment. The stored text does not depend on the embedding model, but run the stack once with real Ollama (`docker compose up`) before the demo.
@@ -122,23 +149,29 @@ Embeddings in this run came from a local stand-in for Ollama, because Ollama cou
 | Full metadata schema on every chunk | `Chunk.metadata()`; `ingestsAPdfWithFullMetadataOnEveryChunk`, `sampleSetIsIngestedEndToEndWithFullMetadataOnEveryChunk` |
 | Chunk size, overlap, embedding model configurable and documented | Configuration table above |
 | Re-running the same file creates no duplicates | `reRunningTheSameFileCreatesNoDuplicates`, `reRunningTheSameFilesCreatesNoDuplicates` (real DB) |
+| Task 3 via REST: `DELETE /ingest/documents/{docId}` removes 4 of 4 chunks, `remainingChunks` 0, orphan check 0; the search that returned the deleted chunk (score 1.0) no longer returns it; deleting again gives HTTP 404 `NOT_FOUND` "nothing was deleted"; delete by name works | OK |
 | Manual check of 20 random chunks shows no broken or garbled text | `GET /ingest/sample?count=20`; result in `docs/manual-check-20-chunks.md` |
 | **Task 2** | |
 | Changed file detected by checksum, unchanged file skipped | `changedFileIsDetectedAndChunkCountAfterUpdateMatchesExpected`, `reRunningTheSameFilesCreatesNoDuplicates` |
 | Old chunks replaced atomically: never a mix, never empty | `replaceDocument` (one transaction + advisory lock); `readersNeverSeeAMixOrAnEmptyResultDuringAnUpdate` |
 | Failure mid-update leaves the previous version intact | `failureMidUpdateLeavesThePreviousVersionIntact`, `failedUpdateRetainsPreviousChunksAndCanBeRetried` |
 | Test confirms chunk count after the update matches the expected count | `changedFileIsDetectedAndChunkCountAfterUpdateMatchesExpected` (expected count computed independently from the new file) |
+| **Task 3** | |
+| Deleting by doc_id removes all of its chunks | `DeletionService`, `deleteDocument`; `deletingByDocIdRemovesAllItsChunksAndTheOrphanCheckReportsZero`, `deletingAnUpdatedDocumentRemovesEveryVersion` |
+| A query about the deleted content no longer returns it | `aQueryAboutDeletedContentNoLongerReturnsIt`; `GET /ingest/search` |
+| An orphan check reports zero leftover vectors | `orphanCheck` (in every delete result and `GET /ingest/orphans`); `orphanCheckFindsLeftoverVectors` proves it detects leftovers |
+| Deleting a non-existent document is safe and returns a clear message | `deletingANonExistentDocumentIsSafeAndReturnsAClearMessage`, `deletingANonExistentDocumentIsSafeAndSaysSo`, `deletingTwiceIsSafe` |
 
 ## Known limits
 
 * Table and column detection are heuristics. Tables whose cells PDFBox returns on separate lines, or whose columns are closer than one font size, are stored as running text (no data lost).
 * Scanned PDFs (images only) are rejected with a clear message; there is no OCR.
 * The PDFBox warning `Using fallback font LiberationSans` is harmless: the container lacks the PDF's standard font and uses a substitute; text extraction is not affected.
-* Deleting documents and the manifest are Story 1 Tasks 3 and 4.
+* The manifest is Story 1 Task 4.
 
 ## Definition of done (baseline), for the team
 - [ ] Code reviewed and merged to main
-- [x] Tests pass (48/48, see Test results)
+- [x] Tests pass (60/60, see Test results)
 - [x] No secrets in the repository (only local placeholders in `.env.example`)
 - [x] README updated
 - [ ] Demo to the product owner

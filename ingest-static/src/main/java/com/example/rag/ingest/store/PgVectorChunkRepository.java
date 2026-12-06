@@ -12,6 +12,7 @@ import org.springframework.transaction.annotation.Transactional;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Optional;
 
 /**
  * Stores chunks through Spring AI's {@link VectorStore} (which calls the embedding model)
@@ -22,6 +23,9 @@ public class PgVectorChunkRepository implements ChunkRepository {
 
     private static final Logger log = LoggerFactory.getLogger(PgVectorChunkRepository.class);
     private static final int BATCH_SIZE = 50;
+    /** Version as an integer, or NULL when it is missing or not a number (such rows are orphans). */
+    private static final String VERSION =
+            "CASE WHEN metadata->>'version' ~ '^[0-9]+$' THEN (metadata->>'version')::integer END";
 
     private final VectorStore vectorStore;
     private final JdbcTemplate jdbc;
@@ -122,6 +126,56 @@ public class PgVectorChunkRepository implements ChunkRepository {
         int deleted = jdbc.update("DELETE FROM vector_store WHERE metadata->>'doc_id' = ?", docId);
         log.info("Deleted {} chunks of {}", deleted, docId);
         return deleted;
+    }
+
+    @Override
+    @Transactional
+    public int deleteDocument(String docId) {
+        lockDocument(docId);
+        int deleted = jdbc.update("DELETE FROM vector_store WHERE metadata->>'doc_id' = ?", docId);
+        log.info("Deleted document {} ({} chunks)", docId, deleted);
+        return deleted;
+    }
+
+    @Override
+    public Optional<String> sourceOf(String docId) {
+        return jdbc.queryForList("SELECT metadata->>'source' FROM vector_store WHERE metadata->>'doc_id' = ? LIMIT 1",
+                String.class, docId).stream().findFirst();
+    }
+
+    @Override
+    public List<DocumentSummary> documents() {
+        return jdbc.query("SELECT metadata->>'doc_id', MIN(metadata->>'source'), MAX(" + VERSION + "), "
+                        + "MIN(metadata->>'checksum'), COUNT(*) FROM vector_store "
+                        + "WHERE metadata->>'doc_id' IS NOT NULL GROUP BY 1 ORDER BY 2",
+                (rs, i) -> new DocumentSummary(rs.getString(1), rs.getString(2), rs.getInt(3),
+                        rs.getString(4), rs.getLong(5)));
+    }
+
+    @Override
+    public OrphanReport orphanCheck() {
+        String missingMetadata = "NOT jsonb_exists_all(s.metadata::jsonb, "
+                + "ARRAY['doc_id','version','source','page','chunk_index','checksum'])";
+        String missingEmbedding = "s.embedding IS NULL";
+        String stale = "(" + VERSION.replace("metadata", "s.metadata") + ") < l.latest";
+        OrphanReport report = jdbc.queryForObject(
+                "WITH latest AS (SELECT metadata->>'doc_id' AS doc_id, MAX(" + VERSION + ") AS latest "
+                        + "FROM vector_store WHERE metadata->>'doc_id' IS NOT NULL GROUP BY 1) "
+                        + "SELECT COUNT(*), "
+                        + "COUNT(*) FILTER (WHERE " + missingMetadata + "), "
+                        + "COUNT(*) FILTER (WHERE " + missingEmbedding + "), "
+                        + "COUNT(*) FILTER (WHERE " + stale + "), "
+                        + "COUNT(*) FILTER (WHERE " + missingMetadata + " OR " + missingEmbedding + " OR " + stale + ") "
+                        + "FROM vector_store s LEFT JOIN latest l ON l.doc_id = s.metadata->>'doc_id'",
+                (rs, i) -> new OrphanReport(rs.getLong(1), rs.getLong(2), rs.getLong(3), rs.getLong(4), rs.getLong(5)));
+        if (report.clean()) {
+            log.info("Orphan check: {} vectors, no orphans", report.totalVectors());
+        } else {
+            log.warn("Orphan check: {} orphaned vectors out of {} ({} missing metadata, {} missing embedding, {} stale versions)",
+                    report.orphanVectors(), report.totalVectors(), report.missingMetadata(),
+                    report.missingEmbedding(), report.staleVersions());
+        }
+        return report;
     }
 
     @Override

@@ -5,15 +5,21 @@ import com.example.rag.ingest.chunk.StructureAwareChunker;
 import com.example.rag.ingest.model.Chunk;
 import com.example.rag.ingest.model.DocumentIdentity;
 import com.example.rag.ingest.pdf.PdfPageExtractor;
+import com.example.rag.ingest.service.DeleteResult;
+import com.example.rag.ingest.service.DeletionService;
 import com.example.rag.ingest.service.IngestResult;
 import com.example.rag.ingest.service.IngestResult.Status;
 import com.example.rag.ingest.service.IngestionService;
+import com.example.rag.ingest.store.OrphanReport;
 import com.example.rag.ingest.support.PdfTestFiles;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIf;
+import org.springframework.ai.document.Document;
 import org.springframework.ai.embedding.EmbeddingModel;
+import org.springframework.ai.vectorstore.SearchRequest;
+import org.springframework.ai.vectorstore.VectorStore;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.context.TestConfiguration;
@@ -44,7 +50,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
- * Tasks 1 and 2 against a real PostgreSQL + pgvector database, through the real Spring wiring
+ * Tasks 1, 2 and 3 against a real PostgreSQL + pgvector database, through the real Spring wiring
  * (PgVectorStore, transactions). Only the embedding model is replaced by {@link FakeEmbeddingModel}.
  *
  * <p>Database: the {@code IT_DB_URL}, {@code IT_DB_USER}, {@code IT_DB_PASSWORD} environment
@@ -86,6 +92,10 @@ class PgVectorIngestionIntegrationTest {
     JdbcTemplate jdbc;
     @Autowired
     EmbeddingModel embeddingModel;
+    @Autowired
+    DeletionService deletion;
+    @Autowired
+    VectorStore vectorStore;
 
     private final StructureAwareChunker chunker = new StructureAwareChunker(200, 20);
     private final PdfPageExtractor extractor = new PdfPageExtractor();
@@ -282,7 +292,111 @@ class PgVectorIngestionIntegrationTest {
         assertThat(countAll()).isEqualTo(expectedChunks("policy.pdf"));
     }
 
+    // ---------------- Task 3 ----------------
+
+    @Test
+    void deletingByDocIdRemovesAllItsChunksAndTheOrphanCheckReportsZero() throws IOException {
+        copySamples();
+        List<IngestResult> ingested = service.ingestAll();
+        IngestResult tables = ingested.stream().filter(r -> r.source().equals("sample-tables.pdf")).findFirst().orElseThrow();
+        int others = countAll() - tables.chunks();
+
+        DeleteResult result = deletion.deleteByDocId(tables.docId());
+
+        assertThat(result.status()).isEqualTo(DeleteResult.Status.DELETED);
+        assertThat(result.deletedChunks()).isEqualTo(tables.chunks());
+        assertThat(result.remainingChunks()).isZero();
+        assertThat(countRows(tables.docId())).isZero();
+        assertThat(countAll()).isEqualTo(others);
+        assertThat(result.orphanCheck().orphanVectors()).isZero();
+        assertThat(deletion.orphanCheck()).satisfies(report -> {
+            assertThat(report.orphanVectors()).isZero();
+            assertThat(report.totalVectors()).isEqualTo(others);
+        });
+    }
+
+    @Test
+    void aQueryAboutDeletedContentNoLongerReturnsIt() throws IOException {
+        copySamples();
+        List<IngestResult> ingested = service.ingestAll();
+        String tablesDocId = ingested.stream().filter(r -> r.source().equals("sample-tables.pdf"))
+                .findFirst().orElseThrow().docId();
+        String query = jdbc.queryForObject("SELECT content FROM vector_store WHERE metadata->>'doc_id' = ? "
+                + "AND content LIKE '%Category 1 | 3 | Team A%'", String.class, tablesDocId);
+
+        List<Document> before = search(query);
+        assertThat(before).isNotEmpty();
+        assertThat(before.get(0).getMetadata().get("doc_id")).isEqualTo(tablesDocId);
+
+        deletion.deleteByDocId(tablesDocId);
+
+        List<Document> after = search(query);
+        assertThat(after).isNotEmpty(); // the other documents still answer
+        assertThat(after).allSatisfy(d -> {
+            assertThat(d.getMetadata().get("doc_id")).isNotEqualTo(tablesDocId);
+            assertThat(d.getText()).doesNotContain("Team A | $1.50");
+        });
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM vector_store WHERE content LIKE '%Team A | $1.50%'",
+                Integer.class)).isZero();
+    }
+
+    @Test
+    void deletingANonExistentDocumentIsSafeAndReturnsAClearMessage() throws IOException {
+        copySamples();
+        service.ingestAll();
+        List<Map<String, Object>> before = snapshot();
+
+        DeleteResult result = deletion.deleteByDocId("doc-0000000000000000");
+
+        assertThat(result.status()).isEqualTo(DeleteResult.Status.NOT_FOUND);
+        assertThat(result.deletedChunks()).isZero();
+        assertThat(result.message()).contains("No document with doc_id doc-0000000000000000 exists; nothing was deleted");
+        assertThat(snapshot()).isEqualTo(before);
+    }
+
+    @Test
+    void deletingAnUpdatedDocumentRemovesEveryVersion() throws IOException {
+        Path file = PdfTestFiles.longDocument(RESOURCES.resolve("policy.pdf"), 2, "retention");
+        IngestResult first = service.ingestByName("policy.pdf");
+        PdfTestFiles.longDocument(file, 4, "archive");
+        service.ingestByName("policy.pdf");
+
+        DeleteResult result = deletion.deleteByName("policy.pdf");
+
+        assertThat(result.docId()).isEqualTo(first.docId());
+        assertThat(result.status()).isEqualTo(DeleteResult.Status.DELETED);
+        assertThat(countAll()).isZero();
+        assertThat(result.orphanCheck().totalVectors()).isZero();
+    }
+
+    @Test
+    void orphanCheckFindsLeftoverVectors() throws IOException {
+        copySamples();
+        service.ingestAll();
+        assertThat(deletion.orphanCheck().orphanVectors()).isZero();
+
+        // 1: an old-version row next to the current version (an interrupted, non-atomic update)
+        jdbc.update("INSERT INTO vector_store (id, content, metadata, embedding) "
+                + "SELECT uuid_generate_v4(), content, jsonb_set(metadata::jsonb, '{version}', '0')::json, embedding "
+                + "FROM vector_store WHERE metadata->>'source' = 'sample-policy.pdf' LIMIT 1");
+        // 2: a row that no doc_id owns
+        jdbc.update("INSERT INTO vector_store (id, content, metadata, embedding) "
+                + "SELECT uuid_generate_v4(), content, (metadata::jsonb - 'doc_id')::json, embedding "
+                + "FROM vector_store WHERE metadata->>'source' = 'sample-tables.pdf' LIMIT 1");
+
+        OrphanReport report = deletion.orphanCheck();
+
+        assertThat(report.staleVersions()).isEqualTo(1);
+        assertThat(report.missingMetadata()).isEqualTo(1);
+        assertThat(report.orphanVectors()).isEqualTo(2);
+        assertThat(report.clean()).isFalse();
+    }
+
     // ---------------- helpers ----------------
+
+    private List<Document> search(String query) {
+        return vectorStore.similaritySearch(SearchRequest.builder().query(query).topK(5).build());
+    }
 
     private FakeEmbeddingModel fake() {
         return (FakeEmbeddingModel) embeddingModel;
